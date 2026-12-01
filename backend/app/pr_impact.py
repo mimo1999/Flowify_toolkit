@@ -118,7 +118,9 @@ def _span(n):
 
 
 def changed_functions(payload, files: dict) -> list:
-    """Functions/methods whose span overlaps a changed hunk; innermost wins per hunk."""
+    """Functions/methods whose span overlaps a changed hunk. An enclosing function counts only for
+    changed lines that fall outside the functions nested in it (an edit inside a nested def is the
+    nested def's change; a new or rewritten outer function is its own change too)."""
     by_file: dict = {}
     for n in payload.function_nodes:
         if n.type in ("function", "method") and _span(n):
@@ -129,8 +131,8 @@ def changed_functions(payload, files: dict) -> list:
             over = [n for n in by_file.get(path, []) if _span(n)[0] <= b and a <= _span(n)[1]]
             for n in over:
                 s = _span(n)
-                inner = any(m is not n and s[0] <= _span(m)[0] and _span(m)[1] <= s[1] and _span(m) != s for m in over)
-                if not inner:
+                inner = [_span(m) for m in over if m is not n and s[0] <= _span(m)[0] and _span(m)[1] <= s[1] and _span(m) != s]
+                if any(not any(i0 <= l <= i1 for i0, i1 in inner) for l in range(max(a, s[0]), min(b, s[1]) + 1)):
                     hit[n.id] = n
     return list(hit.values())
 
@@ -287,6 +289,112 @@ def bucket(c: dict) -> str:
     return "glance" if c["band"] == "medium" else "skim"
 
 
+# ── coverage: what was looked at, what was not, what needs a person ────────────────────────────
+
+# skipped, not "needs a human": documentation, images, and data files in benchmark or fixture folders.
+# requirements*.txt is a dependency change, not documentation.
+_DOC_FILE = re.compile(r"\.(md|rst|adoc|png|jpe?g|gif|svg|ico|webp)$|(^|/)(?!requirements)[^/]*\.txt$"
+                       r"|(^|/)(LICENSE|NOTICE|AUTHORS)[^/]*$"
+                       r"|(^|/)(benchmarks?|fixtures|testdata|test_data)/.*\.(json|jsonl|csv)$", re.I)
+_TRIVIAL = ("#", "//", "/*", "*")
+
+
+def coverage(c: dict, entry: bool = False) -> dict:
+    """What Flowify did with one chunk: `status` flagged (a static check says it breaks something)
+    or scanned; `ran`, the checks that ran; `limits`, what they cannot see here; `needs_human`, the
+    reasons Flowify cannot tell (empty when it can). The UI adds "deep" when Claude has reviewed it.
+    `entry`: the chunk is itself an API endpoint, so having no caller is expected."""
+    py = c["file"].endswith(".py")
+    module = c.get("importers") is not None
+    limits = [] if py else ["calls are resolved by name, and contract checks are Python only"]
+    if module:
+        limits.append("file-level evidence: uses inside the same file are not seen")
+    why = []
+    short = c["name"].rsplit(".", 1)[-1]
+    dunder = short.startswith("__") and short.endswith("__")  # reached as Cls(...) or by the interpreter, not by name
+    if c.get("name_shared") and not dunder:
+        why.append(f"{c['name_shared']:,} functions share this name, so callers that call it by name alone were not checked")
+    if not c["upstream"] and c.get("possible") and not entry and not dunder:
+        why.append(f"no confirmed caller, but {c['possible']:,} unresolved call{'s' if c['possible'] != 1 else ''} by this name may reach it")
+    breaks = any(f["severity"] == "breaks" for f in c.get("findings") or [])
+    return {"status": "flagged" if breaks else "scanned",
+            "ran": ["risk score"] + (["contract checks"] if py else []), "limits": limits, "needs_human": why}
+
+
+def _ranges(lines: list) -> list:
+    out = []
+    for l in sorted(lines):
+        if out and l == out[-1][1] + 1:
+            out[-1][1] = l
+        else:
+            out.append([l, l])
+    return out
+
+
+def _docstring_lines(tree) -> set:
+    """Lines of module and class docstrings (function docstrings sit inside function chunks)."""
+    out = set()
+    for node in [tree, *(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef))]:
+        first = node.body[0] if getattr(node, "body", None) else None
+        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+            out.update(range(first.lineno, (first.end_lineno or first.lineno) + 1))
+    return out
+
+
+def not_analysed(files: dict, deleted: list, before: dict, chunks: list, known: set, src) -> list:
+    """Everything the diff changed that no chunk covers, each with why and whether a person must look:
+    deleted and untracked files, changed lines outside every chunk (a decorator, an import, a bare
+    call), and functions the head no longer defines. Comments, blank lines, docstrings and docs are
+    listed as skipped, not as needing a person."""
+    from app import contract_checks
+    out = []
+    for d in deleted:
+        doc = bool(_DOC_FILE.search(d))
+        out.append({"kind": "deleted_file", "file": d, "line": None, "needs_human": not doc,
+                    "reason": "documentation" if doc else "deleted: anything still importing or calling into it will break"})
+    covered: dict = {}
+    for c in chunks:
+        covered.setdefault(c["file"], set()).update(l for a, b in c["hunks"] for l in range(a, b + 1))
+    for path, hunks in files.items():
+        if path not in known:
+            doc = bool(_DOC_FILE.search(path))
+            out.append({"kind": "untracked_file", "file": path, "line": None, "needs_human": not doc,
+                        "reason": "documentation" if doc else "not code the call graph covers (configuration, data or an "
+                                  "unsupported language): what reads it is unknown"})
+            continue
+        gone_defs = contract_checks.removed_definitions(src, path) if path.endswith(".py") else []
+        rest = {l for a, b in hunks for l in range(a, b + 1)} - covered.get(path, set())
+        if rest:
+            text, tree = src.head(path)
+            doc = _docstring_lines(tree) if tree is not None else set()
+            removed = before.get(path, [])
+            test = _is_test(path)
+            groups: dict = {}  # one entry per file and verdict, listing its line ranges
+            for a, b in _ranges(rest):
+                shown = [text[l - 1] for l in range(a, b + 1) if 0 < l <= len(text) and l not in doc]
+                gone = [x for at, ls in removed if a <= at <= b + 1 for x in ls]
+                trivial = all(not x.strip() or x.strip().startswith(_TRIVIAL) for x in shown + gone)
+                if not trivial and all(not x.strip() or x.strip().startswith(_TRIVIAL) for x in shown) and any(
+                        f"def {q.rsplit('.', 1)[-1]}(" in x for q, _ in gone_defs for x in gone):
+                    continue  # only a removed function's text: reported below as removed_function
+                groups.setdefault("trivial" if trivial else "test" if test else "code", []).append([a, b])
+            for verdict, rs in groups.items():
+                where = ", ".join(f"{a}" if a == b else f"{a}-{b}" for a, b in rs[:8]) + (f" and {len(rs) - 8} more" if len(rs) > 8 else "")
+                out.append({"kind": "outside_chunks", "file": path, "line": rs[0][0], "ranges": rs,
+                            "needs_human": verdict == "code",
+                            "reason": f"lines {where}: " + (
+                                "comments, blank lines or docstrings only" if verdict == "trivial" else
+                                "test setup outside a test function" if verdict == "test" else
+                                "changed outside any function or named value the parser recognised (a decorator, an "
+                                "import, a module-level call or, outside Python, code in an unrecognised construct): not scored")})
+        if gone_defs:
+            for qual, line in gone_defs:
+                out.append({"kind": "removed_function", "file": path, "line": line, "name": qual, "needs_human": True,
+                            "reason": f"`{qual}` was removed or renamed (base line {line}): callers outside this change "
+                                      "may still use it"})
+    return sorted(out, key=lambda g: (not g["needs_human"], g["file"], g["line"] or 0))
+
+
 def review(payload, base: str, committed: bool = False) -> dict:
     """The UI's "review a change": working tree vs `base`. One row per changed function and one per
     module-level edit, each with the lines that changed, a 0-100 risk score with its factors, the
@@ -347,7 +455,18 @@ def review(payload, base: str, committed: bool = False) -> dict:
     mark_top(rows + modules)
 
     known = {n.file_path for n in payload.function_nodes}
+    for c in rows + modules:
+        n = by_id.get(c["id"])
+        c["coverage"] = coverage(c, entry=bool(n and n.adapter_metadata.get("semantic_kind") == "EXPOSES_API"))
+    gaps = not_analysed(files, deleted, before, rows + modules, known, src)
+    needs = [{"kind": "chunk", "id": c["id"], "name": c["name"], "file": c["file"], "line": c["line"],
+              "reason": "; ".join(c["coverage"]["needs_human"])} for c in rows + modules if c["coverage"]["needs_human"]]
+    needs += [g for g in gaps if g["needs_human"]]
+    flagged = sum(c["coverage"]["status"] == "flagged" for c in rows + modules)
     return {"graph_id": payload.graph_id, "base": base, "head": head, "dirty": not committed and bool(files),
+            "not_analysed": gaps, "needs_human": needs,
+            "coverage": {"chunks": len(rows) + len(modules), "flagged": flagged, "scanned": len(rows) + len(modules) - flagged,
+                         "needs_human": len(needs), "skipped": sum(not g["needs_human"] for g in gaps)},
             "functions": rows, "module_chunks": modules,
             "deleted": deleted, "pointers": pointers(rows, set(files)), "has_tests": has_tests,
             "services_config": {"found": bool(config), "error": config_error},
@@ -409,12 +528,41 @@ def _reach(c: dict) -> str:
     return " · ".join(parts)
 
 
+def _coverage_md(out: dict) -> list:
+    """The comment's coverage lines: what was scanned or flagged, what needs a person, what was skipped."""
+    cov = out.get("coverage")
+    if not cov:
+        return []
+    needs = out.get("needs_human") or []
+    skipped = [g for g in out.get("not_analysed") or [] if not g["needs_human"]]
+    head = f"**Coverage:** {cov['scanned']} scanned · {cov['flagged']} flagged by a static check"
+    head += f" · **{len(needs)} need a human**" if needs else ""
+    head += f" · {len(skipped)} skipped" if skipped else ""
+    lines = ["", head]
+    if needs:
+        lines += ["", "**Needs a human: Flowify could not tell**", ""]
+        for n in needs[:MAX_SHOWN]:
+            where = f"{n['file']}:{n['line']}" if n.get("line") else n["file"]
+            what = f"`{n['name']}` ({where})" if n.get("name") else f"`{where}`"
+            lines.append(f"- {what}: {n['reason']}")
+        if len(needs) > MAX_SHOWN:
+            lines.append(f"- …and {len(needs) - MAX_SHOWN} more.")
+    if skipped:
+        lines += ["", f"<details><summary>Skipped ({len(skipped)})</summary>", ""]
+        lines += [f"- `{g['file']}{':' + str(g['line']) if g.get('line') else ''}`: {g['reason']}" for g in skipped[:30]]
+        lines += ["", "</details>"]
+    return lines
+
+
 def render(out: dict) -> str:
     """The PR comment: every change chunk ranked by risk score, then why."""
     chunks = sorted(out["functions"] + out["module_chunks"], key=lambda c: (-c["score"], c["name"]))
-    if not chunks and not out["deleted"]:
+    needs = out.get("needs_human") or []
+    if not chunks and not needs:
         return "### Flowify impact\n\nNo functions changed" + (
             f" ({len(out['unmapped'])} non-code file(s) touched)." if out["unmapped"] else ".")
+    if not chunks:
+        return "\n".join(["### Flowify impact", "", "No functions changed.", *_coverage_md(out)])
     eps = {e for r in out["functions"] for e in r["endpoints"]}
     crossed = {s["name"] for c in chunks for s in c["impact"]["services"] if s["name"] != c["impact"]["own_service"]}
     head = f"**{len(chunks)}** change{'s' if len(chunks) != 1 else ''} ranked by risk"
@@ -434,8 +582,7 @@ def render(out: dict) -> str:
         why = ", ".join(f"{f['name']} +{f['points']} ({f['why']})" for f in c["factors"])
         lines.append(f"{i}. `{c['name']}`: {why}" + (f" — {'; '.join(c['confidence']['notes'])}" if c["confidence"]["notes"] else ""))
     lines += ["", "</details>"]
-    if out["deleted"]:
-        lines.append(f"\nDeleted file(s): {', '.join(f'`{d}`' for d in out['deleted'][:5])} — callers may now dangle.")
+    lines += _coverage_md(out)
     lines += ["", "<sub>Risk is a 0-100 triage score; every point is a named factor. ⚠ = low confidence: the static call graph "
                   "resolves roughly half of real calls (see docs/accuracy.md), so incomplete evidence raises a floor and a short "
                   "list is a place to start, never proof of safety.</sub>"]

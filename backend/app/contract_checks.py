@@ -84,6 +84,17 @@ def _defs(tree) -> dict:
     return out
 
 
+def removed_definitions(src: Sources, path: str) -> list:
+    """[(qualname, base line)] of functions the merge base defines in `path` and the head no longer
+    does (removed or renamed). Empty when either side cannot be parsed."""
+    _, btree = src.base(path)
+    _, htree = src.head(path)
+    if btree is None or htree is None:
+        return []
+    head = _defs(htree)
+    return [(q, defs[0].lineno) for q, defs in _defs(btree).items() if q not in head]
+
+
 def _parents(tree) -> dict:
     return {id(ch): p for p in ast.walk(tree) for ch in ast.iter_child_nodes(p)}
 

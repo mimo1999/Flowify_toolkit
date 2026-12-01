@@ -163,3 +163,84 @@ def test_a_bad_services_file_is_reported_not_fatal(svc_repo):
     out = main.review_change(payload.graph_id, "HEAD")
     assert out["services_config"]["found"] is False and "ignored" in out["services_config"]["error"]
     assert out["functions"][0]["impact"]["own_service"] == "core"             # fell back to directories
+
+
+COV_BASE = '''import os
+
+def handler():
+    return service()
+
+def service():
+    return helper()
+
+def helper():
+    return 1
+
+def old_api():
+    return 3
+'''
+
+
+def test_review_reports_coverage_and_what_needs_a_human(tmp_path, monkeypatch):
+    """Every changed line is accounted for: a scored chunk, a skipped item with its reason, or an item
+    that needs a person because Flowify cannot tell."""
+    monkeypatch.setattr(storage, "_DB_PATH", tmp_path / "t.db")
+    monkeypatch.setattr(storage, "_local", threading.local())
+    monkeypatch.setattr(llm_provider, "_active_provider", None, raising=False)
+    r = tmp_path / "r"
+    r.mkdir()
+    (r / "app.py").write_text(COV_BASE)
+    (r / "legacy.py").write_text("def gone():\n    return 0\n")
+    (r / "README.md").write_text("hello\n")
+    (r / "settings.yaml").write_text("timeout: 30\n")
+    git(r, "init", "-q", "-b", "main")
+    git(r, "add", "-A")
+    git(r, "commit", "-qm", "base")
+    git(r, "checkout", "-qb", "pr")
+    new = COV_BASE.replace("import os", "import sys\n# a note").replace("return 1", "return 11")
+    (r / "app.py").write_text(new.replace("\ndef old_api():\n    return 3\n", ""))
+    (r / "legacy.py").unlink()
+    (r / "README.md").write_text("hello again\n")
+    (r / "settings.yaml").write_text("timeout: 5\n")
+    git(r, "add", "-A")
+    git(r, "commit", "-qm", "change")
+
+    out = pr_impact.review(pipeline.ingest(str(r)), "main", committed=True)
+    helper = next(c for c in out["functions"] if c["name"] == "helper")
+    assert helper["coverage"]["status"] == "scanned" and "contract checks" in helper["coverage"]["ran"]
+    by_kind = {}
+    for g in out["not_analysed"]:
+        by_kind.setdefault(g["kind"], []).append(g)
+    assert by_kind["deleted_file"][0]["file"] == "legacy.py" and by_kind["deleted_file"][0]["needs_human"]
+    assert {g["file"]: g["needs_human"] for g in by_kind["untracked_file"]} == {"README.md": False, "settings.yaml": True}
+    assert [g["name"] for g in by_kind["removed_function"]] == ["old_api"]
+    outside = by_kind["outside_chunks"]
+    assert any(g["needs_human"] and g["line"] == 1 for g in outside)           # the changed import
+    assert not any(g["needs_human"] and "def old_api" in g["reason"] for g in outside)
+    need = {(n.get("name") or n["file"]) for n in out["needs_human"]}
+    assert {"legacy.py", "settings.yaml", "old_api"} <= need and "README.md" not in need
+    assert out["coverage"]["needs_human"] == len(out["needs_human"]) and out["coverage"]["skipped"] >= 1
+
+    md = pr_impact.render(out)
+    assert "**Coverage:**" in md and "need a human" in md and "`old_api`" in md and "Skipped (" in md
+
+
+def test_an_enclosing_function_is_a_change_when_its_own_lines_change():
+    from types import SimpleNamespace as NS
+    fn = lambda i, a, b: NS(id=i, type="function", file_path="m.py", source_span=NS(start_line=a, end_line=b), lineno=a)  # noqa: E731
+    payload = NS(function_nodes=[fn("outer", 1, 10), fn("inner", 3, 5)])
+    ids = lambda files: {n.id for n in pr_impact.changed_functions(payload, files)}  # noqa: E731
+    assert ids({"m.py": [(4, 4)]}) == {"inner"}               # an edit inside the nested def only
+    assert ids({"m.py": [(1, 10)]}) == {"outer", "inner"}     # a new outer function with a nested one
+    assert ids({"m.py": [(8, 8)]}) == {"outer"}
+
+
+def test_coverage_needs_a_human_only_when_flowify_cannot_tell():
+    base = {"file": "a.py", "upstream": 0, "findings": []}
+    assert pr_impact.coverage({**base, "name": "f", "name_shared": 15})["needs_human"]
+    assert not pr_impact.coverage({**base, "name": "Cls.__init__", "name_shared": 15})["needs_human"]   # reached as Cls(...)
+    assert pr_impact.coverage({**base, "name": "f", "possible": 2})["needs_human"]
+    assert not pr_impact.coverage({**base, "name": "route", "possible": 2}, entry=True)["needs_human"]
+    flagged = pr_impact.coverage({**base, "name": "f", "findings": [{"severity": "breaks"}]})
+    assert flagged["status"] == "flagged" and not flagged["needs_human"]
+    assert "contract checks" not in pr_impact.coverage({**base, "file": "a.ts", "name": "f"})["ran"]

@@ -159,6 +159,31 @@ chunks a run, 4 at a time). Model `claude-haiku-5-5` by default (set `FLOWIFY_RE
 - `parts`: changed functions grouped by a call between them or a shared direct caller; two or more
   groups of 30+ lines are shown as "could be split".
 
+## Coverage: what was looked at, and what needs a human (`pr_impact.coverage`, `not_analysed`)
+
+Every changed line ends up in exactly one place, so the report never stays silent about something it did
+not look at:
+
+- **Each chunk** carries `coverage`: `status` is `flagged` (a `breaks` finding) or `scanned`; `ran` lists the
+  checks that ran (risk score, and contract checks for Python); `limits` says what they cannot see here
+  (name-based resolution outside Python, file-level evidence for module-level edits); `needs_human` lists why
+  Flowify cannot tell: the name is shared by so many functions that callers by name were not checked, or it
+  has no confirmed caller while unresolved calls by its name exist. Dunder methods and API endpoints are
+  exempt (they are not called by name, or are expected to have no caller). The UI upgrades the status to
+  "deep scanned" once Claude has reviewed the chunk, to "flagged" on a grounded likely bug, and adds a
+  needs-a-human reason when Claude asks a question.
+- **`not_analysed`** lists everything no chunk covers: deleted files, changed files the graph does not track
+  (configuration, data, other languages), changed lines outside every chunk (decorators, imports,
+  module-level calls, code the regex parsers do not recognise), and functions the head no longer defines
+  (removed or renamed). Documentation, images, benchmark or fixture data, comments, blank lines and docstrings
+  are listed as **skipped**; the rest as **needs a human**.
+- **`needs_human`** collects both, and **`coverage`** counts them. "Needs a human" is a marker and a list, not
+  a bucket: it does not move a change into Must check, so the Must-check size calibrated above is unchanged.
+
+On this repository's own branch (444 changes) it listed 36 items as needing a human and 63 as skipped. Building
+it also found a bug, now fixed: a function that encloses a nested function was not a change
+when its own lines changed (`changed_functions` dropped any function with a nested one).
+
 ## Where a reviewer sees it
 
 - **Review screen** (`QueuePanel.jsx`, `ReviewPanel.jsx`): Review is the home screen for a local
@@ -181,7 +206,8 @@ chunks a run, 4 at a time). Model `claude-haiku-5-5` by default (set `FLOWIFY_RE
   noisy). HTTP, gRPC and queue links between deployed services are mostly invisible to a static call graph.
 - Uses of a changed constant inside its own file are not found; imports are matched on the dotted
   module's tail, so two modules with the same short name can be confused.
-- A change to a decorator line, or the deletion of a function inside a surviving file, is not a chunk.
+- A change to a decorator line, or the deletion of a function inside a surviving file, is not a scored chunk;
+  both are listed in `not_analysed` as needing a human.
 - Scores for JavaScript, TypeScript, Java and C/C++ rest on the regex parsers, which resolve calls by name and
   are noisier (a common function name can collect dependents it does not have); treat those scores as hints.
 - Module-level chunks need a defined name (a constant, a config table, a class attribute). A changed import,
