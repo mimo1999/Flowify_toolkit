@@ -30,11 +30,129 @@ _ID = re.compile(r"^[\w./-]+\.py(::[\w\[\]-]+)+$")
 _SEP = "\x1f"
 
 
-def _git(repo, *args, check=False) -> str:
-    r = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace")
+def _git(repo, *args, check=False, timeout=None) -> str:
+    # no prompt can hang a request: a fetch that needs credentials fails instead
+    r = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=timeout)
     if check and r.returncode:
         raise subprocess.CalledProcessError(r.returncode, ["git", *args], r.stdout, r.stderr)
     return r.stdout if r.returncode == 0 else ""
+
+
+# ── the repository: a git link cloned for Flowify, its branches, commits and pull requests ─────
+
+def _repos_root() -> Path:
+    from app import storage
+    return storage._STORE_DIR.resolve() / ".repos"
+
+
+def is_clone(repo: str) -> bool:
+    return _repos_root() in Path(repo).resolve().parents
+
+
+def clone(url: str) -> Path:
+    """A full clone of `url` that Flowify owns (local mode only: review needs history), fetched and
+    reset to the default branch when it already exists. Raises cloner.InvalidRepoUrl."""
+    from app import cloner
+    url = cloner.validate_repo_url(url)
+    path = _repos_root() / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', url.rsplit('/', 1)[-1])[:40]}-{hashlib.sha1(url.encode()).hexdigest()[:8]}"
+    env = {**os.environ, **cloner._CLONE_ENV}
+    fresh = not (path / ".git").is_dir()
+
+    def run(*a):
+        subprocess.run(["git", *a], env=env, capture_output=True, text=True, check=True, timeout=cloner.CLONE_TIMEOUT)
+
+    try:
+        if fresh:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            run("clone", "-q", "--", url, str(path))
+        else:
+            run("-C", str(path), "fetch", "-q", "--prune", "origin")
+            default = _default_branch(str(path))
+            run("-C", str(path), "checkout", "-q", "--force", "-B", default, f"origin/{default}")
+    except subprocess.TimeoutExpired as e:
+        if fresh:
+            shutil.rmtree(path, ignore_errors=True)
+        raise cloner.InvalidRepoUrl(f"clone took longer than {cloner.CLONE_TIMEOUT} s") from e
+    except subprocess.CalledProcessError as e:
+        if fresh:
+            shutil.rmtree(path, ignore_errors=True)
+        lines = (e.stderr or "").strip().splitlines()
+        raise cloner.InvalidRepoUrl(f"clone failed: {lines[-1] if lines else 'git exited ' + str(e.returncode)}") from e
+    return path
+
+
+def _default_branch(repo: str) -> str:
+    d = _git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").strip().removeprefix("origin/")
+    if d:
+        return d
+    return next((b for b in ("main", "master") if _git(repo, "rev-parse", "--verify", "-q", b)), "HEAD")
+
+
+def github_slug(url: str) -> str | None:
+    m = re.search(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", url or "")
+    return f"{m[1]}/{m[2]}" if m else None
+
+
+def repo_info(repo: str) -> dict:
+    """Name, origin, current branch, default branch and every branch (local and origin's, newest first)."""
+    url = re.sub(r"//[^/@]+@", "//", _git(repo, "remote", "get-url", "origin").strip())  # never show a token
+    current = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    branches = []
+    for n in _git(repo, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin").split():
+        b = n.removeprefix("origin/")
+        if n != "origin" and not n.endswith("/HEAD") and b not in branches:
+            branches.append(b)
+    name = (github_slug(url) or url.rstrip("/").removesuffix(".git").rsplit("/", 1)[-1]) if url else Path(repo).name
+    return {"name": name, "url": url or None, "github": github_slug(url), "clone": is_clone(repo),
+            "branch": None if current == "HEAD" else current, "default_branch": _default_branch(repo),
+            "head": _git(repo, "rev-parse", "--short", "HEAD").strip(), "branches": branches[:300]}
+
+
+def ref_for(repo: str, branch: str) -> str:
+    """The ref to check out for a branch name: the local branch, else origin's."""
+    return branch if _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}") else f"origin/{branch}"
+
+
+def commits(repo: str, ref: str = "HEAD", limit: int = 100) -> list:
+    out = _git(repo, "log", f"-n{limit}", f"--format=%H{_SEP}%h{_SEP}%ct{_SEP}%an{_SEP}%s", ref, "--")
+    rows = [l.split(_SEP) for l in out.splitlines()]
+    return [{"sha": p[0], "short": p[1], "when": int(p[2]), "author": p[3], "subject": p[4]} for p in rows if len(p) == 5]
+
+
+def _github(slug: str, path: str):
+    import urllib.request
+    req = urllib.request.Request(f"https://api.github.com/repos/{slug}{path}",
+                                 headers={"Accept": "application/vnd.github+json", "User-Agent": "flowify"})
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def pull_requests(slug: str) -> list:
+    """Open pull requests on GitHub, most recently updated first. Raises urllib.error.URLError."""
+    from datetime import datetime
+    rows = _github(slug, "/pulls?state=open&sort=updated&direction=desc&per_page=50")
+    return [{"number": p["number"], "title": p["title"], "author": (p.get("user") or {}).get("login", ""),
+             "head": p["head"]["ref"], "base": p["base"]["ref"], "draft": bool(p.get("draft")), "url": p["html_url"],
+             "updated": int(datetime.fromisoformat(p["updated_at"].replace("Z", "+00:00")).timestamp())} for p in rows]
+
+
+_BRANCH = re.compile(r"^(?!.*\.\.)[A-Za-z0-9_][\w./-]{0,199}$")
+
+
+def fetch_pr(repo: str, slug: str, number: int) -> tuple[str, str, str]:
+    """Fetch a pull request's head and its base branch from origin. Returns (head ref, base ref, title)."""
+    pr = _github(slug, f"/pulls/{int(number)}")
+    base = pr["base"]["ref"]
+    if not _BRANCH.match(base):
+        raise ValueError(f"unexpected base branch name {base[:50]!r}")
+    head = f"refs/flowify/pr/{int(number)}"
+    _git(repo, "fetch", "-q", "--no-tags", "origin", f"+refs/pull/{int(number)}/head:{head}",
+         f"+refs/heads/{base}:refs/remotes/origin/{base}", check=True, timeout=300)
+    return head, f"origin/{base}", pr["title"]
 
 
 # ── queue ──────────────────────────────────────────────────────────────────────────────────────

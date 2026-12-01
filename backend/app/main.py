@@ -34,7 +34,7 @@ from .errors import RepoLimitError
 from .models import (
     AgentGraphRequest, IngestRequest, UpdateRequest, QueryRequest, QueryResponse,
     FeedbackRequest, MCPIngestResponse, MCPQueryResponse,
-    ImpactAnalysis, ReviewAIRequest, ReviewTestsRequest, ReviewNotesRequest, QueueOpenRequest,
+    ImpactAnalysis, ReviewAIRequest, ReviewTestsRequest, ReviewNotesRequest, QueueOpenRequest, PROpenRequest, LocalChangesRequest,
 )
 from . import ai_review, contract_checks, review_queue
 
@@ -330,7 +330,13 @@ def _do_ingest(req: IngestRequest):
     max_parse_seconds = _MAX_PARSE_SECONDS if IS_SERVER_MODE else None
 
     try:
-        if req.repo_url:
+        if req.repo_url and not IS_SERVER_MODE:
+            # Local mode keeps a full clone, so branches, pull requests and commit ranges can be reviewed.
+            try:
+                payload = _graph_for(review_queue.clone(req.repo_url))
+            except cloner.InvalidRepoUrl as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+        elif req.repo_url:
             try:
                 display_path = cloner.validate_repo_url(req.repo_url)
                 with cloner.clone_to_temp(req.repo_url) as local_path:
@@ -1013,14 +1019,99 @@ def review_queue_list(graph_id: str, base: str = "main", days: int = 30):
 def review_queue_open(req: QueueOpenRequest):
     """Check a branch out into a Flowify-owned worktree, ingest it (or update it), return its graph."""
     payload = _local_checkout(req.graph_id, req.ref, req.base)
-    try:
-        path = review_queue.open_worktree(payload.repo_path, req.ref)
-    except subprocess.CalledProcessError as e:
-        raise HTTPException(400, f"Could not check out '{req.ref}': {(e.stderr or '').strip()[-200:]}")
+    path = _open_ref(payload.repo_path, req.ref)
+    return {"graph_id": _graph_for(path).graph_id, "repo_path": str(path), "ref": req.ref, "base": req.base}
+
+
+def _graph_for(path) -> object:
+    """The graph of a directory: updated if Flowify has one, else ingested."""
     gid = storage.find_graph_by_repo_path(str(path))
-    wt = pipeline.update(gid) if gid else None
-    wt = wt or pipeline.ingest(str(path))
-    return {"graph_id": wt.graph_id, "repo_path": str(path), "ref": req.ref, "base": req.base}
+    return (pipeline.update(gid) if gid else None) or pipeline.ingest(str(path))
+
+
+def _open_ref(repo: str, ref: str):
+    try:
+        return review_queue.open_worktree(repo, ref)
+    except subprocess.CalledProcessError as e:
+        raise HTTPException(400, f"Could not check out '{ref}': {(e.stderr or '').strip()[-200:]}")
+
+
+@api.get("/repo")
+def repo_details(graph_id: str):
+    """The checkout behind a graph: name, origin, current and default branch, every branch."""
+    return review_queue.repo_info(_local_checkout(graph_id).repo_path)
+
+
+@api.post("/branch/open")
+def open_branch(req: QueueOpenRequest):
+    """Switch the sidebar's branch: the checkout itself when it is on that branch, else a worktree of it."""
+    payload = _local_checkout(req.graph_id, req.ref)
+    if review_queue.repo_info(payload.repo_path)["branch"] == req.ref:
+        return {"graph_id": payload.graph_id, "ref": req.ref, "worktree": False}
+    path = _open_ref(payload.repo_path, review_queue.ref_for(payload.repo_path, req.ref))
+    return {"graph_id": _graph_for(path).graph_id, "ref": req.ref, "worktree": True}
+
+
+@api.get("/commits")
+def list_commits(graph_id: str, ref: str = "HEAD", limit: int = 100):
+    payload = _local_checkout(graph_id, ref)
+    return {"ref": ref, "commits": review_queue.commits(payload.repo_path, ref, max(1, min(limit, 500)))}
+
+
+def _github_slug(payload) -> str:
+    slug = review_queue.github_slug(review_queue.repo_info(payload.repo_path)["url"] or "")
+    if not slug:
+        raise HTTPException(400, "Pull requests are listed from GitHub; this repository has no GitHub origin. Use Compare commits instead.")
+    return slug
+
+
+@api.get("/prs")
+def list_pull_requests(graph_id: str):
+    """Open pull requests of the repository's GitHub origin (GITHUB_TOKEN raises the rate limit)."""
+    slug = _github_slug(_local_checkout(graph_id))
+    try:
+        return {"repo": slug, "prs": review_queue.pull_requests(slug)}
+    except OSError as e:  # URLError and HTTPError are OSErrors
+        raise HTTPException(502, f"GitHub did not answer: {getattr(e, 'reason', e)}")
+
+
+@api.post("/prs/open")
+def open_pull_request(req: PROpenRequest):
+    """Fetch a pull request's head and base, check the head out into a worktree, return its graph."""
+    payload = _local_checkout(req.graph_id)
+    slug = _github_slug(payload)
+    try:
+        head, base, title = review_queue.fetch_pr(payload.repo_path, slug, req.number)
+    except OSError as e:
+        raise HTTPException(502, f"GitHub did not answer: {getattr(e, 'reason', e)}")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as e:
+        raise HTTPException(400, f"Could not fetch pull request #{req.number}: {(getattr(e, 'stderr', '') or str(e)).strip()[-200:]}")
+    path = _open_ref(payload.repo_path, head)
+    return {"graph_id": _graph_for(path).graph_id, "ref": head, "base": base, "label": f"#{req.number} {title}"}
+
+
+UI_URL = os.environ.get("FLOWIFY_UI_URL", "http://localhost:5173").rstrip("/")
+
+
+@api.post("/mcp/local_changes")
+def mcp_local_changes(req: LocalChangesRequest):
+    """Uncommitted changes of a local checkout against its last commit (or `base`), ranked by what
+    they can break, with a link that opens the same review in the UI. For a coding agent's edits."""
+    if IS_SERVER_MODE:
+        raise HTTPException(400, "Local changes can only be reviewed on a local instance.")
+    path = _Path(req.repo_path).expanduser()
+    if not (path / ".git").exists():
+        raise HTTPException(400, f"Not a git checkout: {req.repo_path}")
+    gid = _graph_for(req.repo_path).graph_id  # synced first: line spans come from the graph
+    out = _review(_local_checkout(gid, req.base), req.base)
+    chunks = out["functions"] + out["module_chunks"]
+    chunks.sort(key=lambda c: -c["score"])
+    return {"graph_id": gid, "repo_path": req.repo_path, "base": req.base, "head": out["head"], "coverage": out["coverage"],
+            "chunks": [{"name": c["name"], "file": c["file"], "line": c["line"], "score": c["score"], "band": c["band"],
+                        "bucket": pr_impact.bucket(c), "upstream": c["upstream"], "needs_human": c["coverage"]["needs_human"]}
+                       for c in chunks[:req.max_chunks]],
+            "needs_human": out["needs_human"], "markdown": pr_impact.render(out),
+            "ui_url": f"{UI_URL}/?graph_id={gid}&mode=local"}
 
 
 @api.delete("/queue/worktree")

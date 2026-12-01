@@ -326,23 +326,87 @@ function Disclosure({ title, children }) {
   );
 }
 
-const repoName = (p) => (p || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
+const repoName = (p) => (p || "").replace(/[\\/]+$/, "").replace(/\.git$/, "").split(/[\\/]/).pop() || p;
+
+// The four things to do with a repository. Review modes need git on a local instance.
+const MODES = [
+  { id: "code", title: "Read the codebase", hint: "The call graph: areas, functions, search and trace" },
+  { id: "prs", title: "Pull requests", hint: "Open PRs (and branches), ranked by what they can break" },
+  { id: "compare", title: "Compare commits", hint: "The same review for any two commits on this branch" },
+  { id: "local", title: "Local changes", hint: "Uncommitted edits vs the last commit, e.g. a coding agent's" },
+];
+
+function ModeNav({ repo }) {
+  const mode = useFlowStore((s) => s.mode);
+  const setMode = useFlowStore((s) => s.setMode);
+  const why = (id) => (id === "code" ? null : !repo ? "Needs a local instance and a git repository"
+    : id === "local" && repo.clone ? "Add the repository by its local path to see its uncommitted changes" : null);
+  return (
+    <nav aria-label="What to do">
+      <ul className="-mx-1 flex flex-col gap-0.5">
+        {MODES.map((m) => {
+          const off = why(m.id);
+          return (
+            <li key={m.id}>
+              <button type="button" onClick={() => setMode(m.id)} disabled={!!off} aria-current={mode === m.id ? "page" : undefined}
+                className={`w-full text-left px-3 py-2 rounded-lg transition-colors disabled:cursor-not-allowed ${mode === m.id ? "bg-blue-600/20 ring-1 ring-blue-500/50" : "hover:bg-slate-800/70 disabled:hover:bg-transparent"}`}>
+                <span className={`block text-sm ${off ? "text-slate-500" : mode === m.id ? "text-white font-medium" : "text-slate-100"}`}>{m.title}</span>
+                <span className="block text-xs text-slate-400 leading-snug">{off || m.hint}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </nav>
+  );
+}
+
+function RepoCard({ repoPath, onChange }) {
+  const repo = useFlowStore((s) => s.repo);
+  const branch = useFlowStore((s) => s.branch);
+  const switching = useFlowStore((s) => s.switchingBranch);
+  const switchBranch = useFlowStore((s) => s.switchBranch);
+  const update = useFlowStore((s) => s.update);
+  const loading = useFlowStore((s) => s.loading);
+  const name = repo?.name || repoName(repoPath);
+  return (
+    <div className="rounded-lg bg-[#0f1629] border border-[#1a2540] p-3">
+      <div className="text-xs text-slate-400">Repository</div>
+      <div translate="no" title={repo?.url || repoPath} className="font-mono text-sm text-white truncate">
+        {repo?.url?.startsWith("https://") ? <a href={repo.url} target="_blank" rel="noreferrer" className="hover:underline underline-offset-2">{name}</a> : name}
+      </div>
+      {repo && (
+        <>
+          <label htmlFor="branch-select" className="mt-2.5 block text-xs text-slate-400">Branch</label>
+          <select id="branch-select" value={branch || ""} disabled={!!switching} onChange={(e) => switchBranch(e.target.value)} translate="no"
+            className="mt-1 w-full bg-[#0a0f1a] border border-[#1e2d4a] rounded-lg px-2.5 py-1.5 text-sm font-mono text-slate-100 disabled:opacity-60 focus-visible:outline-none focus-visible:border-blue-500 focus-visible:ring-2 focus-visible:ring-blue-500/40">
+            {!repo.branches.includes(branch) && <option value={branch || ""}>{branch || `detached at ${repo.head}`}</option>}
+            {repo.branches.map((b) => <option key={b} value={b}>{b}{b === repo.default_branch ? "  (default)" : ""}</option>)}
+          </select>
+          {switching && <p role="status" className="mt-1 text-xs text-slate-400">Opening <span translate="no" className="font-mono">{switching}</span>. The first time reads the whole branch.</p>}
+        </>
+      )}
+      <div className="mt-2 flex gap-3 text-xs">
+        <button onClick={onChange} className="text-blue-300 hover:text-blue-200 underline-offset-2 hover:underline">Change</button>
+        <button onClick={update} disabled={loading} title="Re-read only the files changed since the last ingest" className="text-blue-300 hover:text-blue-200 underline-offset-2 hover:underline disabled:opacity-40">
+          {loading ? "Working…" : "Sync changes"}
+        </button>
+      </div>
+    </div>
+  );
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 export default function Sidebar() {
   const {
-    repoPath, setRepoPath, ingest, update,
+    repoPath, setRepoPath, ingest,
     graphId, loading, error,
     exportGraph, exportStatus,
-    serverStopped, openSummary, openInsights, downloadReport, openHelp, openTrace, openReview, closeReview, reviewOpen,
+    serverStopped, openSummary, openInsights, downloadReport, openHelp, openTrace, reviewOpen, repo,
   } = useFlowStore();
   const config = useServerConfig();
   const serverMode = config?.server_mode ?? false;
-  // Review needs git on a local checkout; for one, it is the home screen.
-  const canReview = !!config && !serverMode && !/^https?:\/\//i.test(repoPath || "");
-  useEffect(() => {
-    if (graphId && canReview) openReview();
-  }, [graphId, canReview]);  // eslint-disable-line react-hooks/exhaustive-deps
+  const canReview = !!repo;  // the backend only describes a repository it can run git in
   const [editingRepo, setEditingRepo] = useState(false);
   const showForm = !graphId || editingRepo;
   const exporting = exportStatus === "downloading";
@@ -429,33 +493,14 @@ export default function Sidebar() {
             )}
           </form>
         ) : (
-          <div className="rounded-lg bg-[#0f1629] border border-[#1a2540] p-3">
-            <div className="text-xs text-slate-400">Repository</div>
-            <div translate="no" title={repoPath} className="font-mono text-sm text-white truncate">{repoName(repoPath)}</div>
-            <div className="mt-2 flex gap-3 text-xs">
-              <button onClick={() => setEditingRepo(true)} className="text-blue-300 hover:text-blue-200 underline-offset-2 hover:underline">Change</button>
-              <button onClick={update} disabled={loading} title="Re-read only the files changed since the last ingest" className="text-blue-300 hover:text-blue-200 underline-offset-2 hover:underline disabled:opacity-40">
-                {loading ? "Working…" : "Sync changes"}
-              </button>
-            </div>
-          </div>
+          <RepoCard repoPath={repoPath} onChange={() => setEditingRepo(true)} />
         )}
 
         {!showForm && error && (
           <div role="alert" className="text-sm text-rose-300 bg-rose-950/40 border border-rose-900/60 rounded-lg p-2.5 break-words">{error}</div>
         )}
 
-        {graphId && canReview && (
-          <div role="tablist" aria-label="Mode" className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0f1629] border border-[#1a2540]">
-            {[["Review", true, "Rank what a change can break"], ["Explore", false, "The graph, search, trace and hotspots"]].map(([label, isReview, hint]) => (
-              <button key={label} type="button" role="tab" aria-selected={reviewOpen === isReview} title={hint}
-                onClick={() => (isReview ? openReview() : closeReview())}
-                className={`py-1.5 rounded-md text-sm font-medium transition-colors ${reviewOpen === isReview ? "bg-blue-600 text-white" : "text-slate-300 hover:text-white"}`}>
-                {label}
-              </button>
-            ))}
-          </div>
-        )}
+        {graphId && <ModeNav repo={repo} />}
 
         {/* Explore tools; the review screen has its own controls */}
         {graphId && !(canReview && reviewOpen) && (

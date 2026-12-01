@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { API, apiFetch, useFlowStore } from "../store.js";
 import { CloseIcon, Code } from "./Inspector.jsx";
 import QueuePanel, { reviewRecordKey, readRecord, writeRecord } from "./QueuePanel.jsx";
+import ComparePanel from "./ComparePanel.jsx";
 
 const fmt = new Intl.NumberFormat();
 const plural = (n, one, many = `${one}s`) => `${fmt.format(n)} ${n === 1 ? one : many}`;
@@ -25,6 +26,18 @@ const BUCKETS = [
   { id: "skim", title: "Skim" },
 ];
 const ORDER = { must: 0, glance: 1, skim: 2 };
+
+// What Flowify did with a change (pr_impact.coverage), upgraded by Claude's result when there is one:
+// flagged (a static check or a grounded likely bug), deep (Claude reviewed it), or scanned; plus the
+// reasons a person must look because Flowify cannot tell.
+const STATUS = { flagged: "Flagged", deep: "Deep scanned (Claude)", scanned: "Scanned" };
+function toolState(c, ai) {
+  const notes = ai?.status === "ok" ? ai.notes : [];
+  const needs = [...(c.coverage?.needs_human || [])];
+  if (notes.some((n) => n.kind === "question")) needs.push("Claude raised a question the code alone cannot answer");
+  const status = breaksOf(c).length || notes.some((n) => n.kind === "likely_bug") ? "flagged" : ai?.status === "ok" ? "deep" : "scanned";
+  return { status, needs };
+}
 const noteKey = (c) => `${c.file}::${c.name}`;
 
 function reachLine(c) {
@@ -96,6 +109,8 @@ function ChunkItem({ c, active, state, onPick }) {
   const brk = breaksOf(c).length;
   const checks = (c.findings || []).length - brk;
   const top = [...c.factors].sort((a, b) => b.points - a.points).slice(0, 2).map((f) => f.name);
+  const ai = useFlowStore((s) => s.aiResults[c.id]);
+  const needs = toolState(c, ai).needs.length > 0;
   return (
     <li>
       <button type="button" onClick={() => onPick(c.id)} aria-current={active ? "true" : undefined} className={`${rowBtn} ${active ? activeRow : ""}`}>
@@ -112,7 +127,9 @@ function ChunkItem({ c, active, state, onPick }) {
             <span className="truncate">{(brk || checks) ? "· " : ""}{top.join(" · ") || "no factors"}</span>
           </span>
           {state === "stale" && <span className="block text-xs text-amber-300">changed since you checked</span>}
-          {c.confidence.level === "low" && <span className="block text-xs text-amber-300/90">low confidence</span>}
+          {needs
+            ? <span className="block text-xs text-amber-300">needs a human: Flowify could not tell</span>
+            : c.confidence.level === "low" && <span className="block text-xs text-amber-300/90">low confidence</span>}
         </span>
         <span className="sr-only">{state === "done" ? "checked" : state === "stale" ? "changed since you checked" : state === "flagged" ? "needs changes" : ""}</span>
       </button>
@@ -392,6 +409,9 @@ function ChunkEvidence({ c, graphId, author, state, flag, onToggle, onFlag, onGr
     setTimeout(() => setCopied(""), 2000);
   };
   const authorNote = notes?.chunks?.[noteKey(c)];
+  const ai = useFlowStore((s) => s.aiResults[c.id]);
+  const tool = toolState(c, ai);
+  const ran = [...(c.coverage?.ran || []), ...(ai?.status === "ok" ? ["Claude"] : [])];
 
   return (
     <div className="flex-1 min-w-0 flex flex-col">
@@ -402,8 +422,21 @@ function ChunkEvidence({ c, graphId, author, state, flag, onToggle, onFlag, onGr
             <h2 translate="no" className="font-mono text-base text-white break-words">{c.name}</h2>
             <p translate="no" className="text-xs text-slate-400 font-mono break-all">{c.file}:{c.line}{c.kind === "module" ? " · module-level edit" : ""}</p>
             <p className="text-xs text-slate-300 mt-0.5">{reachLine(c)}</p>
+            {c.coverage && (
+              <p className="text-xs text-slate-400 mt-0.5">
+                <span className={tool.status === "flagged" ? "text-rose-300" : "text-slate-300"}>{STATUS[tool.status]}</span>
+                {ran.length > 0 && <> · {ran.join(", ")}</>}
+                {c.coverage.limits.length > 0 && <> · {c.coverage.limits.join("; ")}</>}
+              </p>
+            )}
           </div>
         </div>
+        {tool.needs.length > 0 && (
+          <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-sm text-amber-100">
+            <p className="font-semibold text-amber-200">Needs a human: Flowify could not tell</p>
+            <ul className="mt-1 list-disc pl-4 text-xs leading-relaxed">{tool.needs.map((w, i) => <li key={i}>{w}</li>)}</ul>
+          </div>
+        )}
         <div className="mt-3 flex flex-wrap gap-2">
           <button type="button" onClick={onToggle} aria-pressed={state === "done"} className={primary}>
             {state === "done" ? "Checked · undo" : state === "stale" ? "Check again" : "Mark checked"}
@@ -455,7 +488,7 @@ function ChunkEvidence({ c, graphId, author, state, flag, onToggle, onFlag, onGr
 
 // ── finish ──────────────────────────────────────────────────────────────────────────────────
 
-function summaryMarkdown(target, chunks, rec) {
+function summaryMarkdown(target, chunks, rec, review, aiResults) {
   const flagged = chunks.filter((c) => rec.flags[c.id]);
   const done = chunks.filter((c) => rec.checked[c.id] === c.hash);
   const must = chunks.filter((c) => bucketOf(c) === "must");
@@ -470,12 +503,22 @@ function summaryMarkdown(target, chunks, rec) {
     }
   }
   if (open.length) lines.push("", `**Not reviewed yet** (must check): ${open.map((c) => `\`${c.name}\``).join(", ")}`);
+  // what the tool itself looked at, so the summary says what nobody (human or tool) checked
+  const states = chunks.map((c) => ({ c, ...toolState(c, aiResults[c.id]) }));
+  const count = (s) => states.filter((x) => x.status === s).length;
+  const gaps = review?.not_analysed || [];
+  const needs = [...states.filter((x) => x.needs.length).map((x) => `\`${x.c.name}\` (${x.c.file}:${x.c.line}): ${x.needs.join("; ")}`),
+    ...gaps.filter((g) => g.needs_human).map((g) => `\`${g.name || g.file}\`${g.line ? ` (${g.file}:${g.line})` : ""}: ${g.reason.replaceAll("`", "")}`)];
+  lines.push("", `**Flowify coverage**: ${count("flagged")} flagged, ${count("deep")} deep scanned by Claude, ${count("scanned")} scanned, ${gaps.filter((g) => !g.needs_human).length} skipped.`);
+  if (needs.length) lines.push("", "**Flowify could not tell (needs a human)**", ...needs.map((n) => `- ${n}`));
   lines.push("", "<sub>Ranked by Flowify: blast radius from the static call graph, static contract checks. A short list is a place to start, never proof of safety.</sub>");
   return lines.join("\n");
 }
 
 function Finish({ target, chunks, rec, onClose }) {
-  const text = summaryMarkdown(target, chunks, rec);
+  const review = useFlowStore((s) => s.review);
+  const aiResults = useFlowStore((s) => s.aiResults);
+  const text = summaryMarkdown(target, chunks, rec, review, aiResults);
   const [copied, setCopied] = useState("");
   const done = chunks.filter((c) => rec.checked[c.id] === c.hash).length;
   const flagged = chunks.filter((c) => rec.flags[c.id]).length;
@@ -523,7 +566,8 @@ function BranchReview() {
   const testRuns = useFlowStore((s) => s.testRuns);
   const saveNotes = useFlowStore((s) => s.saveNotes);
 
-  const recKey = reviewRecordKey(mainGraph, target.ref);
+  const homeGraph = useFlowStore((s) => s.homeGraphId);
+  const recKey = reviewRecordKey(homeGraph, target.ref);
   const [rec, setRec] = useState(() => readRecord(recKey));
   useEffect(() => { setRec(readRecord(recKey)); }, [recKey]);
   const update = (fn) => setRec((r) => { const next = fn(r); writeRecord(recKey, next); return next; });
@@ -591,6 +635,8 @@ function BranchReview() {
   const aiNotes = Object.values(aiResults).reduce((n, r) => n + (r.notes?.length || 0), 0);
   const aiAsked = must.filter((c) => aiResults[c.id]).length;
   const parts = (review?.parts || []).filter((p) => p.lines >= 30);
+  const gaps = review?.not_analysed || [];
+  const needsHuman = chunks.filter((c) => toolState(c, aiResults[c.id]).needs.length).length + gaps.filter((g) => g.needs_human).length;
   const notes = review?.notes;
 
   // author readiness: every must-check change has passing reaching tests or a current note
@@ -624,7 +670,7 @@ function BranchReview() {
     <section aria-label={`Review ${target.label}`} className="absolute inset-0 z-30 flex flex-col bg-[#0a0f1a]">
       {/* header */}
       <div className="flex items-center gap-2 px-3 md:px-4 py-2.5 border-b border-[#1a2540] shrink-0 min-w-0">
-        <button type="button" onClick={back} aria-label="Back to the review queue" className="w-8 h-8 shrink-0 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-800"><BackIcon /></button>
+        <button type="button" onClick={back} aria-label="Back" className="w-8 h-8 shrink-0 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-800"><BackIcon /></button>
         <h2 className="min-w-0 text-base font-semibold text-white truncate">
           <span translate="no" className="font-mono">{target.label}</span>
           <span className="text-slate-400 font-normal"> vs <span translate="no" className="font-mono">{target.base}</span></span>
@@ -645,6 +691,7 @@ function BranchReview() {
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-2 border-b border-[#1a2540] text-sm shrink-0">
           <span className="text-white"><span className="font-semibold tabular-nums">{must.length}</span> must check</span>
           {brk > 0 && <span className="flex items-center gap-1 text-rose-300"><BreakIcon /><span className="tabular-nums">{brk}</span> break{brk === 1 ? "s" : ""} a caller</span>}
+          {needsHuman > 0 && <span className="flex items-center gap-1 text-amber-300" title="Flowify could not tell: see the changes marked 'needs a human' and the Not analysed list"><WarnIcon /><span className="tabular-nums">{needsHuman}</span> need{needsHuman === 1 ? "s" : ""} a human</span>}
           {untested > 0 && <span className="text-slate-300"><span className="tabular-nums">{untested}</span> untested</span>}
           {parts.length >= 2 && <span className="text-slate-300" title={parts.map((p) => p.files.join(", ")).join("\n")}>{parts.length} independent parts: could be split</span>}
           {aiNotes > 0 && <span className="text-slate-300">Claude: {plural(aiNotes, "note")}</span>}
@@ -708,15 +755,19 @@ function BranchReview() {
                     <span className="block mt-1 text-slate-400">That is what the graph could link, not proof that nothing changed that matters. Untracked new files are not included.</span>
                   </p>
                 )}
-                {((review.could_not_check || []).length > 0 || review.deleted.length > 0 || review.unmapped.length > 0 || review.services_config?.error) && (
+                {(gaps.length > 0 || review.services_config?.error) && (
                   <div className="mt-3 px-4 py-3 border-t border-[#1a2540] text-xs text-slate-400 leading-relaxed">
-                    <h3 className="font-semibold text-amber-300 mb-1">Could not check</h3>
-                    {(review.could_not_check || []).map((l) => (
-                      <p key={l.id}><span translate="no" className="font-mono text-slate-300">{l.name}</span>: {fmt.format(l.shared_by)} functions share its name, so calls made by name alone are not attributed.</p>
-                    ))}
-                    {review.deleted.length > 0 && <p>Deleted: <span translate="no" className="font-mono text-slate-300">{review.deleted.slice(0, 5).join(", ")}</span>. Anything still calling into {review.deleted.length === 1 ? "it" : "them"} will break.</p>}
-                    {review.unmapped.length > 0 && <p>Changed, but not code the graph tracks: <span translate="no">{review.unmapped.slice(0, 6).join(", ")}</span>{review.unmapped.length > 6 ? ` and ${review.unmapped.length - 6} more` : ""}.</p>}
-                    {review.services_config?.error && <p><span translate="no" className="font-mono text-slate-300">{review.services_config.error}</span></p>}
+                    <h3 className="font-semibold text-slate-300 mb-1">Not analysed ({gaps.length})</h3>
+                    <ul className="flex flex-col gap-1">
+                      {gaps.slice(0, 15).map((g, i) => (
+                        <li key={i} className={g.needs_human ? "text-amber-200" : ""}>
+                          <span translate="no" className="font-mono text-slate-200">{g.name || g.file}{g.line ? `:${g.line}` : ""}</span>
+                          {g.needs_human ? " · needs a human: " : " · skipped: "}{g.reason.replaceAll("`", "")}
+                        </li>
+                      ))}
+                    </ul>
+                    {gaps.length > 15 && <p className="mt-1">and {gaps.length - 15} more.</p>}
+                    {review.services_config?.error && <p className="mt-1"><span translate="no" className="font-mono text-slate-300">{review.services_config.error}</span></p>}
                   </div>
                 )}
               </>
@@ -746,6 +797,7 @@ function BranchReview() {
 export default function ReviewPanel() {
   const open = useFlowStore((s) => s.reviewOpen);
   const target = useFlowStore((s) => s.reviewTarget);
+  const mode = useFlowStore((s) => s.mode);
   if (!open) return null;
-  return target ? <BranchReview /> : <QueuePanel />;
+  return target ? <BranchReview /> : mode === "compare" ? <ComparePanel /> : <QueuePanel />;
 }

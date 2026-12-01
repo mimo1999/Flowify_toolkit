@@ -156,7 +156,8 @@ All provider responses are cached to `_store/llm_cache/` keyed by SHA256 of the 
 | `ANTHROPIC_MODEL` | `claude-3-5-haiku-20241022` | Claude model |
 | `OPENAI_API_KEY` | *(unset)* | OpenAI API key |
 | `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model |
-| `GITHUB_TOKEN` | *(unset)* | GitHub token for Copilot |
+| `GITHUB_TOKEN` | *(unset)* | GitHub token for Copilot; also raises the rate limit (60/h unauthenticated) for the Pull requests list |
+| `FLOWIFY_UI_URL` | `http://localhost:5173` | Where the `review_local_changes` MCP tool's "Open in Flowify" link points |
 | `OPENCLAW_API_KEY` | *(unset)* | OpenClaw API key |
 | `OPENCLAW_API_URL` | *(unset)* | OpenClaw endpoint |
 | `FLOWIFY_STORE` | `./_store` | Graph + cache storage directory |

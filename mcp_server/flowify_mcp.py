@@ -418,7 +418,40 @@ async def list_tools() -> list[Tool]:
                 "required": ["graph_id"],
             },
         ),
+        Tool(
+            name="review_local_changes",
+            description=(
+                "Review the uncommitted changes in a local git checkout against its last commit: "
+                "every changed function ranked by what it can break (0-100 risk score), what needs a "
+                "human, and a link that opens the same review in the Flowify UI. Use it after editing "
+                "code, before committing, to show the user where to look."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo_path": {"type": "string", "description": "Absolute path of the git checkout."},
+                    "base": {"type": "string", "description": "Compare against this ref instead of HEAD.", "default": "HEAD"},
+                },
+                "required": ["repo_path"],
+            },
+        ),
     ]
+
+
+# ── review_local_changes ─────────────────────────────────────────────────────
+
+async def _handle_review_local_changes(args: dict) -> list[TextContent]:
+    repo_path = (args.get("repo_path") or "").strip()
+    if not repo_path:
+        return _error("repo_path is required")
+    try:
+        r = await _request("post", "/mcp/local_changes", json={"repo_path": repo_path, "base": args.get("base") or "HEAD"})
+    except httpx.HTTPStatusError as exc:
+        return _error(f"HTTP {exc.response.status_code}: {exc.response.text[:300]}")
+    except Exception as exc:
+        logger.exception("review_local_changes failed")
+        return _error(str(exc))
+    return _text(f"{r['markdown']}\n\nOpen in Flowify: {r['ui_url']}")
 
 
 # ── Tool dispatcher ──────────────────────────────────────────────────────────
@@ -440,6 +473,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
         "find_dead_code":      _handle_find_dead_code,
         "search_rationale":    _handle_search_rationale,
         "architecture_report": _handle_architecture_report,
+        "review_local_changes": _handle_review_local_changes,
     }
     handler = dispatch.get(name)
     if handler is None:

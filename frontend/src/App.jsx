@@ -26,7 +26,12 @@ export default function App() {
     const depth = params.get("depth");
     const nodeId = params.get("node_id");
     if (gid) {
-      useFlowStore.setState({ graphId: gid, repoPath: rp || gid });
+      useFlowStore.setState({ graphId: gid, homeGraphId: gid, repoPath: rp || gid });
+      // ?mode=local is the link review_local_changes (MCP) hands back: open straight on that review
+      const mode = params.get("mode");
+      useFlowStore.getState().loadRepo().then(() => {
+        if (["prs", "compare", "local"].includes(mode) && useFlowStore.getState().repo) useFlowStore.getState().setMode(mode);
+      });
       const q = params.get("query");
       const doLoad = depth
         ? () => loadDepthView(parseInt(depth, 10))

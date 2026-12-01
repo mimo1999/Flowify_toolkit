@@ -165,6 +165,19 @@ export const useFlowStore = create((set, get) => ({
   // What is being reviewed: null = the queue screen; otherwise a branch opened into its own
   // worktree graph, or the author's working copy (`author: true`, the loaded graph itself).
   reviewTarget: null,
+  // What the user is doing: "code" (read the codebase), "prs", "compare" or "local" (review screens).
+  mode: "code",
+  // The repository as added (its graph is `homeGraphId`); `graphId` follows the branch picked in the sidebar.
+  homeGraphId: null,
+  repo: null,
+  branch: null,
+  switchingBranch: "",
+  prs: null,
+  prsLoading: false,
+  prsError: "",
+  openingPR: 0,
+  commits: null,
+  commitsError: "",
   queue: null,
   queueBase: "main",
   queueDays: 30,
@@ -210,23 +223,116 @@ export const useFlowStore = create((set, get) => ({
       });
       if (!r.ok) throw new Error(await r.text());
       const { graph_id } = await r.json();
-      set({
-        graphId: graph_id, nodes: {}, edges: {}, expanded: {},
-        rootIds: [], selectedId: null, explanation: "", queryNodes: [],
-        executionSteps: [], graphNodesConsulted: 0, conversationId: null,
-        flowSummary: null, flowSummaryError: "",
-        insights: null, insightsError: "", nodeRefs: null, nodeMetrics: {}, fileMetrics: {},
-        // A fresh ingest starts a new session — old history would otherwise
-        // point Back at a different repository's graph.
-        viewHistory: [], currentDepth: null, focusLaneId: null,
-        trace: null, traceStep: -1, traceStarts: [], traceError: "", review: null, reviewOpen: false, reviewError: "",
-        reviewTarget: null, queue: null, aiResults: {}, testRuns: {},
-      });
-      await get().loadInitial();
+      set({ homeGraphId: graph_id, repo: null, branch: null, prs: null, prsError: "", commits: null, queue: null });
+      get().setMode("code");
+      await get().showGraph(graph_id);
+      await get().loadRepo();
     } catch (e) {
       set({ error: String(e) });
     } finally {
       set({ loading: false });
+    }
+  },
+
+  // Point the canvas at another graph (a fresh ingest or another branch) and start it from scratch.
+  showGraph: async (graphId) => {
+    set({
+      graphId, nodes: {}, edges: {}, expanded: {},
+      rootIds: [], selectedId: null, explanation: "", queryNodes: [],
+      executionSteps: [], graphNodesConsulted: 0, conversationId: null,
+      flowSummary: null, flowSummaryError: "",
+      insights: null, insightsError: "", nodeRefs: null, nodeMetrics: {}, fileMetrics: {},
+      // Back must not point at a different graph's nodes.
+      viewHistory: [], currentDepth: null, focusLaneId: null,
+      trace: null, traceStep: -1, traceStarts: [], traceError: "",
+    });
+    await get().loadInitial();
+  },
+
+  // The checkout behind the added repository: name, branches. Fails quietly where there is no git.
+  loadRepo: async () => {
+    const { homeGraphId } = get();
+    if (!homeGraphId) return;
+    try {
+      const r = await apiFetch(`${API}/repo?graph_id=${homeGraphId}`);
+      if (!r.ok) throw new Error();
+      const repo = await r.json();
+      set({ repo, branch: repo.branch || repo.default_branch, queueBase: repo.default_branch });
+    } catch {
+      set({ repo: null });
+    }
+  },
+
+  switchBranch: async (branch) => {
+    const { homeGraphId, mode } = get();
+    set({ switchingBranch: branch, error: "" });
+    try {
+      const r = await apiFetch(`${API}/branch/open`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ graph_id: homeGraphId, ref: branch }),
+      });
+      const body = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(body?.detail || `Could not switch to ${branch} (${r.status})`);
+      set({ branch });
+      await get().showGraph(body.graph_id);
+      if (mode === "compare") get().loadCommits();
+    } catch (e) {
+      set({ error: e.message || String(e) });
+    } finally {
+      set({ switchingBranch: "" });
+    }
+  },
+
+  setMode: (mode) => {
+    set({ mode, reviewOpen: mode !== "code", reviewTarget: null, review: null, reviewError: "", aiResults: {}, aiUsage: null, testRuns: {} });
+    if (mode === "prs") { get().loadPRs(); get().loadQueue(); }
+    if (mode === "compare") get().loadCommits();
+    if (mode === "local") get().openWorkingCopy();
+  },
+
+  loadPRs: async () => {
+    set({ prsLoading: true, prsError: "" });
+    try {
+      const r = await apiFetch(`${API}/prs?graph_id=${get().homeGraphId}`);
+      const body = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(body?.detail || `Could not list pull requests (${r.status})`);
+      set({ prs: body.prs });
+    } catch (e) {
+      set({ prs: null, prsError: e.message || String(e) });
+    } finally {
+      set({ prsLoading: false });
+    }
+  },
+
+  openPR: async (number) => {
+    set({ openingPR: number, prsError: "" });
+    try {
+      const r = await apiFetch(`${API}/prs/open`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ graph_id: get().homeGraphId, number }),
+      });
+      const body = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(body?.detail || `Could not open #${number} (${r.status})`);
+      set({ reviewTarget: { graphId: body.graph_id, ref: body.ref, base: body.base, committed: true, author: false, label: body.label },
+            aiResults: {}, aiUsage: null, testRuns: {} });
+      await get().runReview();
+    } catch (e) {
+      set({ prsError: e.message || String(e) });
+    } finally {
+      set({ openingPR: 0 });
+    }
+  },
+
+  // Commits of the branch on the canvas, newest first, for Compare.
+  loadCommits: async () => {
+    set({ commits: null, commitsError: "" });
+    try {
+      const r = await apiFetch(`${API}/commits?graph_id=${get().graphId}&ref=HEAD&limit=100`);
+      const body = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(body?.detail || `Could not list commits (${r.status})`);
+      set({ commits: body.commits });
+    } catch (e) {
+      set({ commitsError: e.message || String(e) });
     }
   },
 
@@ -757,19 +863,12 @@ export const useFlowStore = create((set, get) => ({
     await get().loadInitial();
   },
 
-  // Review opens on the queue; a branch or the working copy is picked from there.
-  openReview: () => {
-    set({ reviewOpen: true });
-    if (!get().reviewTarget && !get().queue && !get().queueLoading) get().loadQueue();
-  },
-  closeReview: () => set({ reviewOpen: false }),
-  backToQueue: () => {
-    set({ reviewTarget: null, review: null, reviewError: "", aiResults: {}, aiUsage: null, testRuns: {} });
-    get().loadQueue();  // opened checkouts and disk use changed
-  },
+  closeReview: () => get().setMode("code"),
+  // Back from a review to the list it was opened from (local changes have none: back to the code).
+  backToQueue: () => get().setMode(get().mode === "local" ? "code" : get().mode),
 
   loadQueue: async (base, days) => {
-    const { graphId } = get();
+    const graphId = get().homeGraphId;
     const b = (base ?? get().queueBase).trim() || "main";
     const d = days ?? (b === get().queueBase ? get().queueDays : 30);  // a refresh keeps the window, a new base resets it
     if (!graphId) return;
@@ -786,37 +885,39 @@ export const useFlowStore = create((set, get) => ({
     }
   },
 
-  // The author's own change: the working copy against the base, uncommitted edits included.
+  // Local changes: the checkout's uncommitted edits against its last commit (what a coding agent left).
   openWorkingCopy: () => {
-    const { graphId, queueBase } = get();
-    set({ reviewTarget: { graphId, ref: null, base: queueBase, committed: false, author: true, label: "My working copy" },
+    const { homeGraphId } = get();
+    set({ reviewTarget: { graphId: homeGraphId, ref: null, base: "HEAD", committed: false, author: true, label: "Local changes" },
           aiResults: {}, aiUsage: null, testRuns: {} });
     get().runReview();
   },
 
-  // A branch from the queue: checked out into a Flowify-owned worktree, ingested, then reviewed.
-  openBranch: async (ref) => {
-    const { graphId, queueBase } = get();
-    set({ openingRef: ref, queueError: "" });
+  // A branch from the queue, or a commit range from Compare: checked out into a Flowify-owned
+  // worktree, ingested, then reviewed against `base`.
+  openBranch: async (ref, base, label) => {
+    const { homeGraphId, queueBase } = get();
+    const b = base || queueBase;
+    set({ openingRef: ref, queueError: "", commitsError: "" });
     try {
       const r = await apiFetch(`${API}/queue/open`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ graph_id: graphId, ref, base: queueBase }),
+        body: JSON.stringify({ graph_id: homeGraphId, ref, base: b }),
       });
       const body = await r.json().catch(() => null);
       if (!r.ok) throw new Error(body?.detail || `Could not open ${ref} (${r.status})`);
-      set({ reviewTarget: { graphId: body.graph_id, ref, base: queueBase, committed: true, author: false, label: ref },
+      set({ reviewTarget: { graphId: body.graph_id, ref, base: b, committed: true, author: false, label: label || ref },
             aiResults: {}, aiUsage: null, testRuns: {} });
       await get().runReview();
     } catch (e) {
-      set({ queueError: e.message || String(e) });
+      set({ [get().mode === "compare" ? "commitsError" : "queueError"]: e.message || String(e) });
     } finally {
       set({ openingRef: "" });
     }
   },
 
   removeBranch: async (ref) => {
-    const { graphId } = get();
+    const graphId = get().homeGraphId;
     await apiFetch(`${API}/queue/worktree?graph_id=${graphId}&ref=${encodeURIComponent(ref)}`, { method: "DELETE" }).catch(() => {});
     await get().loadQueue();
   },

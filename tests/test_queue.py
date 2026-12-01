@@ -146,3 +146,40 @@ def test_a_test_run_that_cannot_start_says_why(repo, monkeypatch):
 
 def test_refs_that_sanitise_alike_get_separate_worktrees():
     assert review_queue.worktree_path("r", "feature/a") != review_queue.worktree_path("r", "feature_a")
+
+
+def test_repo_info_branches_commits_and_switching(repo):
+    from app import main
+    from app.models import LocalChangesRequest, QueueOpenRequest
+    git(repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+    info = review_queue.repo_info(str(repo))
+    assert info["name"] == "acme/widgets" and info["github"] == "acme/widgets" and info["branch"] == "main"
+    assert set(info["branches"]) == {"main", "feat/helper", "chore/lonely"} and info["default_branch"] == "main" and not info["clone"]
+    assert review_queue.ref_for(str(repo), "feat/helper") == "feat/helper"
+    assert review_queue.ref_for(str(repo), "gone") == "origin/gone"
+    log = review_queue.commits(str(repo), "feat/helper")
+    assert [c["subject"] for c in log] == ["change helper", "base"] and log[0]["when"] > 0
+
+    payload = pipeline.ingest(str(repo))
+    assert main.open_branch(QueueOpenRequest(graph_id=payload.graph_id, ref="main")) == {"graph_id": payload.graph_id, "ref": "main", "worktree": False}
+    other = main.open_branch(QueueOpenRequest(graph_id=payload.graph_id, ref="feat/helper"))
+    assert other["worktree"] and other["graph_id"] != payload.graph_id
+    review_queue.remove_worktree(str(repo), "feat/helper")
+
+    (repo / "app.py").write_text(SRC.replace("return 1", "return 111"))   # what a coding agent left behind
+    out = main.mcp_local_changes(LocalChangesRequest(repo_path=str(repo)))
+    assert out["graph_id"] == payload.graph_id and [c["name"] for c in out["chunks"]] == ["helper"]
+    assert out["chunks"][0]["bucket"] in ("must", "glance", "skim") and "helper" in out["markdown"]
+    assert out["ui_url"].endswith(f"?graph_id={payload.graph_id}&mode=local")
+
+
+def test_pull_requests_come_from_github_and_only_from_github(monkeypatch):
+    calls = []
+    monkeypatch.setattr(review_queue, "_github", lambda slug, path: calls.append((slug, path)) or [{
+        "number": 7, "title": "Fix it", "user": {"login": "ada"}, "head": {"ref": "fix"}, "base": {"ref": "main"},
+        "draft": False, "html_url": "https://github.com/acme/widgets/pull/7", "updated_at": "2026-11-30T10:00:00Z"}])
+    (pr,) = review_queue.pull_requests("acme/widgets")
+    assert pr["number"] == 7 and pr["author"] == "ada" and pr["base"] == "main" and pr["updated"] > 0
+    assert calls[0][0] == "acme/widgets"
+    assert review_queue.github_slug("git@github.com:acme/widgets.git") == "acme/widgets"
+    assert review_queue.github_slug("https://gitlab.com/acme/widgets") is None

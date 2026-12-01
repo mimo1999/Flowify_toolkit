@@ -691,3 +691,15 @@ class QueueOpenRequest(BaseModel):
     graph_id: str
     ref: str
     base: str = "main"
+
+
+class PROpenRequest(BaseModel):
+    graph_id: str
+    number: int = Field(gt=0)
+
+
+class LocalChangesRequest(BaseModel):
+    """Review a checkout's uncommitted changes against its last commit (MCP)."""
+    repo_path: str
+    base: str = "HEAD"
+    max_chunks: int = Field(20, ge=1, le=200)
