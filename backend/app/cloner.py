@@ -99,7 +99,7 @@ def _dir_size_mb(path: Path) -> float:
 
 
 @contextlib.contextmanager
-def clone_to_temp(url: str):
+def clone_to_temp(url: str, env: dict | None = None):
     """Shallow-clone *url* into a fresh temp dir under FLOWIFY_WORKDIR and
     yield its path. The directory is always removed on exit, success or not.
 
@@ -111,7 +111,7 @@ def clone_to_temp(url: str):
     os.makedirs(FLOWIFY_WORKDIR, exist_ok=True)
     tmp_dir = tempfile.mkdtemp(prefix="flowify-clone-", dir=FLOWIFY_WORKDIR)
     try:
-        env = {**os.environ, **_CLONE_ENV}
+        env = env or {**os.environ, **_CLONE_ENV}  # a hosted visitor's token arrives as hosted.env()
         try:
             subprocess.run(["git", "clone", "--depth", "1", "--single-branch", "--", normalized, tmp_dir],
                            env=env, capture_output=True, text=True, check=True, timeout=CLONE_TIMEOUT)

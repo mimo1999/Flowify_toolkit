@@ -120,21 +120,22 @@ def commits(repo: str, ref: str = "HEAD", limit: int = 100) -> list:
     return [{"sha": p[0], "short": p[1], "when": int(p[2]), "author": p[3], "subject": p[4]} for p in rows if len(p) == 5]
 
 
-def _github(slug: str, path: str):
+def _github(slug: str, path: str, token: str | None = None):
+    """GitHub REST GET. `token` is a hosted visitor's own; locally GITHUB_TOKEN/GH_TOKEN is used."""
     import urllib.request
     req = urllib.request.Request(f"https://api.github.com/repos/{slug}{path}",
                                  headers={"Accept": "application/vnd.github+json", "User-Agent": "flowify"})
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    token = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.load(r)
 
 
-def pull_requests(slug: str) -> list:
+def pull_requests(slug: str, token: str | None = None) -> list:
     """Open pull requests on GitHub, most recently updated first. Raises urllib.error.URLError."""
     from datetime import datetime
-    rows = _github(slug, "/pulls?state=open&sort=updated&direction=desc&per_page=50")
+    rows = _github(slug, "/pulls?state=open&sort=updated&direction=desc&per_page=50", token)
     return [{"number": p["number"], "title": p["title"], "author": (p.get("user") or {}).get("login", ""),
              "head": p["head"]["ref"], "base": p["base"]["ref"], "draft": bool(p.get("draft")), "url": p["html_url"],
              "updated": int(datetime.fromisoformat(p["updated_at"].replace("Z", "+00:00")).timestamp())} for p in rows]

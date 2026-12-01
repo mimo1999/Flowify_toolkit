@@ -22,7 +22,7 @@ Flowify builds a static flow graph of the entire codebase up front and updates i
 
 Under the hood, Flowify ingests a codebase through three phases (repo context → AST/semantic enrichment → continuous learning), renders it with ReactFlow, and lets you explore and query it through a dark-themed UI. The LLM backend is fully pluggable — Ollama (local, free) is recommended for development; Claude, OpenAI, GitHub Copilot, and any OpenAI-compatible endpoint are supported — and every graph is also reachable by AI agents through an MCP server and a plain JSON export.
 
-**Live demo**: [flowify-7vcn.onrender.com](https://flowify-7vcn.onrender.com/) — paste a public git URL and explore its graph (reviewing changes needs a local instance, see below). Hosted on Render's free tier, so it sleeps after 15 minutes idle (~30-60s cold start on the first request).
+**Live demo**: [flowify-7vcn.onrender.com](https://flowify-7vcn.onrender.com/) — paste a public git URL and explore its graph; add your own GitHub token in the sidebar to switch branches, review pull requests and compare commits, read-only. Hosted on Render's free tier, so it sleeps after 15 minutes idle (~30-60s cold start on the first request).
 
 ---
 
@@ -46,7 +46,7 @@ Under the hood, Flowify ingests a codebase through three phases (repo context �
 4. **Finish**: one click marks every low-risk change skimmed; *Finish* copies a review summary for the PR. After the author pushes again, only the changes edited since you checked are shown.
 5. **Authors** check their own change first: run the tests that reach each must-check change, or leave a note, saved to `.flowify/review.json`.
 
-Scoring, checks, coverage and limits: [docs/change-risk.md](docs/change-risk.md). Reviewing needs git and a local instance (`FLOWIFY_MODE=local`); a hosted instance reads codebases only.
+Scoring, checks, coverage and limits: [docs/change-risk.md](docs/change-risk.md). On a hosted instance every option is shown: *Read the codebase* works for anyone, *Pull requests*, *Compare commits* and the branch dropdown unlock (read-only) once the visitor adds their own GitHub token, and test runs, Claude notes, author notes and *Local changes* need a local instance (`FLOWIFY_MODE=local`).
 
 ## Features
 
@@ -158,6 +158,8 @@ A hosted instance can run with **no server-side LLM key at all** (`LLM_PROVIDER=
 
 The key lives only in that request's context and is never logged or persisted. Note: on the hosted demo, **ingestion always uses the deterministic heuristic provider regardless of this header** — a single ingest can make dozens-to-hundreds of LLM calls, which would blow through a per-visitor key's rate limits fast; BYO keys apply to query and flow-summary generation, the two per-visitor (not per-repo) LLM touchpoints.
 
+The same applies to git: a request carrying `X-Flowify-GitHub-Token` (the UI keeps it in the tab's `sessionStorage`) may list branches and pull requests and review them read-only on a hosted instance. The token is passed to git as an HTTP header through environment config (never in a URL, argv or `.git/config`), is never logged or stored, and each visitor's clone is kept apart from everyone else's.
+
 ### All providers
 
 | `LLM_PROVIDER` value | Provider | Required env var(s) |
@@ -268,7 +270,7 @@ Render's default GitHub auto-deploy.
 
 The `review-workflow` branch adds the review screen, queue, test runs, author notes and Claude notes. Before merging it into the branch Render deploys from:
 
-- **Hosted site: no config change.** Every review, queue, branch, commit, pull-request, local-changes, test-run, notes and Claude endpoint returns 400 in `server` mode, and does so before loading the graph. The UI then offers only *Read the codebase*. Git links in `server` mode are still shallow-cloned and deleted.
+- **Hosted site: no config change.** Without a visitor token the git-backed options are greyed out and their endpoints answer 401. With one, `/repo`, `/branch/open`, `/commits`, `/prs` and `/review/hosted` work read-only from a per-session shallow clone (200 commits, deepened once to reach a branch point) under `$FLOWIFY_WORKDIR/flowify-hosted/`; each review's checkout is removed at once, and the janitor removes clones with the graphs (`FLOWIFY_GRAPH_TTL_H`). `/review/hosted` and `/branch/open` share the per-IP ingest rate limit. Queue, test-run, notes, Claude and local-changes endpoints still return 400 in `server` mode. Adding a git link clones anonymously first and retries with the token only for a private repository.
 - **Local git links are kept.** In `local` mode a git link is a full clone under `_store/.repos/` (reused and fetched when added again), plus up to 5 review checkouts under `_store/.worktrees/`. Delete those folders to reclaim disk. Pull requests are read from the GitHub REST API (`GITHUB_TOKEN` optional) and fetched as `refs/flowify/pr/<n>`. `render.yaml` already sets `FLOWIFY_CORS_ORIGINS="*"`, and `server` mode still defaults to `*`. No Anthropic key is needed on the server.
 - **Image:** `anthropic` is a new Python dependency and GitPython is gone. git was already installed in the [Dockerfile](Dockerfile), and is now the only way the app talks to git (clone, update, diff, worktrees).
 - **Clones time out after 300 s** (`cloner.CLONE_TIMEOUT`). A slow repo now fails with a clear error instead of holding the single worker.
@@ -355,7 +357,7 @@ and the built frontend use. See the router-mounting comment at the top of
 | `GET` | `/provider_info` | — | Active LLM provider name + model |
 | `GET` | `/limits` | — | Active ingest thresholds (`null` outside server mode) |
 
-### Review endpoints (local mode, git checkouts only)
+### Review endpoints (local mode; on a hosted instance `/repo`, `/branch/open`, `/commits`, `/prs` and `/review/hosted` work with a visitor's GitHub token)
 
 | Method | Path | Body / Params | Returns |
 |---|---|---|---|
@@ -371,6 +373,7 @@ and the built frontend use. See the router-mounting comment at the top of
 | `POST` | `/review/ai` | `{graph_id, base, chunk_ids, author}` | Claude notes on the picked chunks (needs `ANTHROPIC_API_KEY`) |
 | `POST` | `/review/tests` | `{graph_id, base, chunk_id}` | Runs the pytest tests that reach one chunk |
 | `PUT` | `/review/notes` | `{graph_id, chunks}` | Writes the author's notes to `.flowify/review.json` |
+| `POST` | `/review/hosted` | `{graph_id, pr}` or `{graph_id, base, head}` | Hosted instances, with `X-Flowify-GitHub-Token`: clones what it needs and returns `{graph_id, label, base, review}` in one request |
 
 ### Analysis endpoints
 
