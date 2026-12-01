@@ -339,8 +339,15 @@ const MODES = [
 function ModeNav({ repo }) {
   const mode = useFlowStore((s) => s.mode);
   const setMode = useFlowStore((s) => s.setMode);
-  const why = (id) => (id === "code" ? null : !repo ? "Needs a local instance and a git repository"
-    : id === "local" && repo.clone ? "Add the repository by its local path to see its uncommitted changes" : null);
+  const why = (id) => {
+    if (id === "code") return null;
+    if (!repo) return "Needs a git repository";
+    if (id === "local") return repo.hosted ? "Runs on your machine: one command, see the README"
+      : repo.clone ? "Add the repository by its local path to see its uncommitted changes" : null;
+    if (repo.hosted && !repo.token) return "Add a GitHub token above to use this";
+    if (id === "prs" && repo.hosted && !repo.github) return "Pull requests are read from GitHub";
+    return null;
+  };
   return (
     <nav aria-label="What to do">
       <ul className="-mx-1 flex flex-col gap-0.5">
@@ -361,6 +368,46 @@ function ModeNav({ repo }) {
   );
 }
 
+const TOKEN_SHAPE = /^[A-Za-z0-9_]{20,255}$/;  // same check as the server's hosted.valid_token
+
+// Hosted demo only: the visitor's own token unlocks branches, pull requests and compare.
+function GithubToken() {
+  const saved = useFlowStore((s) => s.githubToken);
+  const save = useFlowStore((s) => s.setGithubToken);
+  const refused = useFlowStore((s) => s.repo?.token_error);
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [bad, setBad] = useState(false);
+  const run = async (t) => { setBusy(true); await save(t); setBusy(false); setDraft(""); };
+  if (saved) {
+    return (
+      <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+        <span className={refused ? "text-rose-300" : "text-emerald-300"}>{refused ? "GitHub token not accepted" : "GitHub token added"}</span>
+        <span className="text-slate-500">· this tab only</span>
+        <button type="button" onClick={() => run("")} disabled={busy} className="ml-auto text-blue-300 hover:text-blue-200 underline-offset-2 hover:underline">Remove</button>
+        {refused && <span role="alert" className="basis-full text-rose-300">{refused}</span>}
+      </div>
+    );
+  }
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); if (TOKEN_SHAPE.test(draft.trim())) run(draft); else setBad(true); }} className="mt-2.5">
+      <label htmlFor="gh-token" className="block text-xs text-slate-400">GitHub token</label>
+      <div className="mt-1 flex gap-1.5">
+        <input id="gh-token" type="password" value={draft} onChange={(e) => { setDraft(e.target.value); setBad(false); }} autoComplete="off" spellCheck={false}
+          placeholder="github_pat_…" aria-describedby="gh-token-hint" aria-invalid={bad || undefined}
+          className="min-w-0 flex-1 bg-[#0a0f1a] border border-[#1e2d4a] rounded-lg px-2.5 py-1.5 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus-visible:outline-none focus-visible:border-blue-500 focus-visible:ring-2 focus-visible:ring-blue-500/40" />
+        <button type="submit" disabled={busy || !draft.trim()} className="shrink-0 px-2.5 py-1.5 rounded-lg text-sm bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40">{busy ? "…" : "Add"}</button>
+      </div>
+      {bad && <p role="alert" className="mt-1 text-xs text-rose-300">That does not look like a GitHub token (letters, digits and _ only).</p>}
+      <p id="gh-token-hint" className="mt-1 text-xs text-slate-400 leading-snug">
+        Unlocks branches, pull requests and compare. Read-only is enough:{" "}
+        <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noreferrer" className="text-blue-300 hover:text-blue-200 underline underline-offset-2">create one</a>.
+        Kept in this tab only, never stored on the server.
+      </p>
+    </form>
+  );
+}
+
 function RepoCard({ repoPath, onChange }) {
   const repo = useFlowStore((s) => s.repo);
   const branch = useFlowStore((s) => s.branch);
@@ -378,12 +425,15 @@ function RepoCard({ repoPath, onChange }) {
       {repo && (
         <>
           <label htmlFor="branch-select" className="mt-2.5 block text-xs text-slate-400">Branch</label>
-          <select id="branch-select" value={branch || ""} disabled={!!switching} onChange={(e) => switchBranch(e.target.value)} translate="no"
-            className="mt-1 w-full bg-[#0a0f1a] border border-[#1e2d4a] rounded-lg px-2.5 py-1.5 text-sm font-mono text-slate-100 disabled:opacity-60 focus-visible:outline-none focus-visible:border-blue-500 focus-visible:ring-2 focus-visible:ring-blue-500/40">
-            {!repo.branches.includes(branch) && <option value={branch || ""}>{branch || `detached at ${repo.head}`}</option>}
+          <select id="branch-select" value={branch || ""} disabled={!!switching || (repo.hosted && !repo.token)} onChange={(e) => switchBranch(e.target.value)} translate="no"
+            aria-describedby={repo.hosted && !repo.token ? "branch-hint" : undefined}
+            className="mt-1 w-full bg-[#0a0f1a] border border-[#1e2d4a] rounded-lg px-2.5 py-1.5 text-sm font-mono text-slate-100 disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:border-blue-500 focus-visible:ring-2 focus-visible:ring-blue-500/40">
+            {!repo.branches.includes(branch) && <option value={branch || ""}>{branch || (repo.hosted ? "default branch" : `detached at ${repo.head}`)}</option>}
             {repo.branches.map((b) => <option key={b} value={b}>{b}{b === repo.default_branch ? "  (default)" : ""}</option>)}
           </select>
+          {repo.hosted && !repo.token && <p id="branch-hint" className="mt-1 text-xs text-slate-400">Other branches need a GitHub token.</p>}
           {switching && <p role="status" className="mt-1 text-xs text-slate-400">Opening <span translate="no" className="font-mono">{switching}</span>. The first time reads the whole branch.</p>}
+          {repo.hosted && <GithubToken />}
         </>
       )}
       <div className="mt-2 flex gap-3 text-xs">

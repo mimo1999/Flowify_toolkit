@@ -9,9 +9,11 @@ root paths like ``/mcp/ingest`` directly). If a built frontend is present at
 either router.
 """
 from __future__ import annotations
+import contextlib as _contextlib
 import hashlib
 import logging
 import os
+import shutil
 import re as _re
 import subprocess
 import uuid
@@ -34,9 +36,9 @@ from .errors import RepoLimitError
 from .models import (
     AgentGraphRequest, IngestRequest, UpdateRequest, QueryRequest, QueryResponse,
     FeedbackRequest, MCPIngestResponse, MCPQueryResponse,
-    ImpactAnalysis, ReviewAIRequest, ReviewTestsRequest, ReviewNotesRequest, QueueOpenRequest, PROpenRequest, LocalChangesRequest,
+    ImpactAnalysis, ReviewAIRequest, ReviewTestsRequest, ReviewNotesRequest, QueueOpenRequest, PROpenRequest, LocalChangesRequest, HostedReviewRequest,
 )
-from . import ai_review, contract_checks, review_queue
+from . import ai_review, cloner, contract_checks, hosted, review_queue
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -85,6 +87,21 @@ async def _session_middleware(request: Request, call_next):
         return await call_next(request)
     finally:
         _session_ctx.reset(token)
+
+
+@app.middleware("http")
+async def _github_token_middleware(request: Request, call_next):
+    """A hosted visitor's own GitHub token (X-Flowify-GitHub-Token), for this request only. It unlocks
+    branches, pull requests and compare on the hosted demo (see hosted.py); never logged or stored."""
+    t = request.headers.get("x-flowify-github-token", "").strip()
+    if t and not hosted.valid_token(t):
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=400, content={"detail": "That does not look like a GitHub token."})
+    reset = hosted.token_ctx.set(t)
+    try:
+        return await call_next(request)
+    finally:
+        hosted.token_ctx.reset(reset)
 
 
 @app.middleware("http")
@@ -339,11 +356,21 @@ def _do_ingest(req: IngestRequest):
         elif req.repo_url:
             try:
                 display_path = cloner.validate_repo_url(req.repo_url)
-                with cloner.clone_to_temp(req.repo_url) as local_path:
-                    payload = pipeline.ingest(
-                        str(local_path), max_nodes=max_nodes,
-                        max_source_bytes=max_source_bytes, max_parse_seconds=max_parse_seconds,
-                    )
+                def ingest_with(env):
+                    with cloner.clone_to_temp(req.repo_url, env=env) as local_path:
+                        return pipeline.ingest(
+                            str(local_path), max_nodes=max_nodes,
+                            max_source_bytes=max_source_bytes, max_parse_seconds=max_parse_seconds,
+                        )
+                # Anonymous first, so a stale token never blocks a public repository; the visitor's
+                # own token is the retry that opens a private one.
+                token = hosted.token_ctx.get()
+                try:
+                    payload = ingest_with(None)
+                except cloner.InvalidRepoUrl as e:
+                    if not token or not str(e).startswith("clone failed"):
+                        raise
+                    payload = ingest_with(hosted.env(token))
             except cloner.InvalidRepoUrl as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
             storage.set_repo_path(payload.graph_id, display_path)
@@ -1038,13 +1065,113 @@ def _open_ref(repo: str, ref: str):
 
 @api.get("/repo")
 def repo_details(graph_id: str):
-    """The checkout behind a graph: name, origin, current and default branch, every branch."""
+    """The checkout behind a graph: name, origin, current and default branch, every branch. On the
+    hosted demo, a git link's repository: branches only once the visitor has added a GitHub token."""
+    if _is_hosted_link(graph_id):
+        url, token = storage.repo_path(graph_id), hosted.token_ctx.get()
+        slug = review_queue.github_slug(url)
+        out = {"name": slug or url.rsplit("/", 1)[-1], "url": url, "github": slug, "clone": True, "hosted": True,
+               "token": bool(token), "head": "", "branch": None, "default_branch": None, "branches": []}
+        if token:
+            try:  # a refused token is reported, not raised: the UI must still offer to remove it
+                with _hosted_errors():
+                    out["default_branch"], out["branches"] = hosted.remote_branches(url, token)
+                out["branch"] = (storage.load_meta(graph_id, "hosted") or {}).get("branch") or out["default_branch"]
+            except HTTPException as e:
+                out["token"], out["token_error"] = False, e.detail
+        return out
     return review_queue.repo_info(_local_checkout(graph_id).repo_path)
+
+
+# ── the hosted demo with a visitor's GitHub token: read-only branches, pull requests, compare ──────
+
+def _is_hosted_link(graph_id: str) -> bool:
+    if not IS_SERVER_MODE:
+        return False
+    _check_owned(graph_id)
+    return (storage.repo_path(graph_id) or "").startswith("https://")
+
+
+def _hosted_repo(graph_id: str) -> tuple:
+    """(origin URL, the visitor's token, the session) for a git-link graph on the hosted demo."""
+    if not _is_hosted_link(graph_id):
+        raise HTTPException(400, "This needs a repository added by git link.")
+    token = hosted.token_ctx.get()
+    if not token:
+        raise HTTPException(401, "Add a GitHub token in the sidebar to use branches, pull requests and compare on the hosted demo.")
+    return storage.repo_path(graph_id), token, _session_ctx.get() or "anonymous"
+
+
+@_contextlib.contextmanager
+def _hosted_errors():
+    try:
+        yield
+    except (hosted.HostedGitError, cloner.InvalidRepoUrl) as e:
+        raise HTTPException(400, str(e))
+    except OSError as e:  # GitHub REST: URLError / HTTPError
+        code = getattr(e, "code", None)
+        hint = " Check that the token can read this repository." if code in (401, 403, 404) else ""
+        raise HTTPException(502, f"GitHub said: {getattr(e, 'reason', e)}.{hint}")
+    except RepoLimitError as e:
+        raise HTTPException(413, str(e))
+
+
+@_contextlib.contextmanager
+def _hosted_ingest(clone, ref: str, url: str, branch: str | None):
+    """Check `ref` out of the session's clone, read it into an owned graph, drop the checkout. The
+    graph stays until the janitor's TTL: the review screen reads function source from it."""
+    path = review_queue.open_worktree(str(clone), ref)
+    try:
+        payload = pipeline.ingest(str(path), max_nodes=_MAX_INGEST_NODES, max_source_bytes=_MAX_SOURCE_BYTES,
+                                  max_parse_seconds=_MAX_PARSE_SECONDS)
+        storage.set_owner(payload.graph_id, _session_ctx.get() or "anonymous")
+        storage.store_meta(payload.graph_id, "hosted", {"branch": branch})
+        yield payload
+        storage.set_repo_path(payload.graph_id, url)
+    finally:
+        review_queue._git(str(clone), "worktree", "remove", "--force", str(path))
+        shutil.rmtree(path, ignore_errors=True)
+
+
+@api.post("/review/hosted")
+def review_hosted(req: HostedReviewRequest):
+    """Hosted demo, with a visitor's GitHub token: review a pull request (`pr`) or a commit range
+    (`base`..`head`) read-only, in one request. No test runs, Claude notes or author notes here."""
+    url, token, owner = _hosted_repo(req.graph_id)
+    with _hosted_errors():
+        clone = hosted.clone(url, token, owner)
+        if req.pr:
+            slug = review_queue.github_slug(url)
+            if not slug:
+                raise HTTPException(400, "Pull requests are read from GitHub.")
+            head, base, title = hosted.pull_request(clone, token, slug, req.pr)
+            label, branch = f"#{req.pr} {title}", None
+        else:
+            bad = next((r for r in (req.base, req.head) if not r or not _GIT_REF.match(r)
+                        or not review_queue._git(str(clone), "rev-parse", "--verify", "-q", f"{r}^{{commit}}")), None)
+            if bad is not None:
+                raise HTTPException(400, f"'{(bad or '')[:50]}' is not a commit in this repository's recent history")
+            head, base, label, branch = req.head, req.base, req.head, None
+        with _hosted_ingest(clone, head, url, branch) as payload:
+            out = _diff_review(payload, base, committed=True)
+    out.update(parts=review_queue.parts(out["functions"]), notes={}, ai_available=False, hosted=True)
+    return {"graph_id": out["graph_id"], "ref": head, "base": base, "label": label, "review": out}
 
 
 @api.post("/branch/open")
 def open_branch(req: QueueOpenRequest):
-    """Switch the sidebar's branch: the checkout itself when it is on that branch, else a worktree of it."""
+    """Switch the sidebar's branch: the checkout itself when it is on that branch, else a worktree of it.
+    Hosted demo: the default branch is the graph already loaded; any other is read from the session's clone."""
+    if _is_hosted_link(req.graph_id):
+        url, token, owner = _hosted_repo(req.graph_id)
+        with _hosted_errors():
+            default, _ = hosted.remote_branches(url, token)
+            if req.ref == default:
+                return {"graph_id": req.graph_id, "ref": req.ref, "worktree": False}
+            clone = hosted.clone(url, token, owner)
+            with _hosted_ingest(clone, hosted.branch_ref(clone, token, req.ref), url, req.ref) as payload:
+                pass
+        return {"graph_id": payload.graph_id, "ref": req.ref, "worktree": True}
     payload = _local_checkout(req.graph_id, req.ref)
     if review_queue.repo_info(payload.repo_path)["branch"] == req.ref:
         return {"graph_id": payload.graph_id, "ref": req.ref, "worktree": False}
@@ -1054,6 +1181,12 @@ def open_branch(req: QueueOpenRequest):
 
 @api.get("/commits")
 def list_commits(graph_id: str, ref: str = "HEAD", limit: int = 100):
+    if _is_hosted_link(graph_id):  # the branch on the canvas, from the session's shallow clone
+        url, token, owner = _hosted_repo(graph_id)
+        with _hosted_errors():
+            clone = hosted.clone(url, token, owner)
+            branch = (storage.load_meta(graph_id, "hosted") or {}).get("branch") or review_queue._default_branch(str(clone))
+            return {"ref": branch, "commits": review_queue.commits(str(clone), hosted.branch_ref(clone, token, branch), max(1, min(limit, 150)))}
     payload = _local_checkout(graph_id, ref)
     return {"ref": ref, "commits": review_queue.commits(payload.repo_path, ref, max(1, min(limit, 500)))}
 
@@ -1068,6 +1201,13 @@ def _github_slug(payload) -> str:
 @api.get("/prs")
 def list_pull_requests(graph_id: str):
     """Open pull requests of the repository's GitHub origin (GITHUB_TOKEN raises the rate limit)."""
+    if _is_hosted_link(graph_id):
+        url, token, _ = _hosted_repo(graph_id)
+        slug = review_queue.github_slug(url)
+        if not slug:
+            raise HTTPException(400, "Pull requests are read from GitHub; this repository is not on GitHub.")
+        with _hosted_errors():
+            return {"repo": slug, "prs": review_queue.pull_requests(slug, token)}
     slug = _github_slug(_local_checkout(graph_id))
     try:
         return {"repo": slug, "prs": review_queue.pull_requests(slug)}
@@ -2046,7 +2186,8 @@ def mcp_architectural_summary(graph_id: str):
 # Server-mode hardening: rate limiting + TTL janitor
 # ---------------------------------------------------------------------------
 
-_RATE_LIMITED_PREFIXES = ("/ingest_repo", "/mcp/ingest", "/agent/graph", "/query", "/mcp/query")
+_RATE_LIMITED_PREFIXES = ("/ingest_repo", "/mcp/ingest", "/agent/graph", "/query", "/mcp/query",
+                          "/review/hosted", "/branch/open")  # each of the last two clones and ingests
 _RATE_LIMIT_WINDOW_S = 60.0
 _RATE_LIMIT_MAX = int(os.environ.get("FLOWIFY_RATE_LIMIT_PER_MIN", "6"))
 _rate_buckets: dict[str, list[float]] = {}
@@ -2152,6 +2293,9 @@ def _start_graph_janitor() -> None:
                 deleted = storage.delete_older_than(cutoff)
                 if deleted:
                     logger.info(f"[janitor] deleted {len(deleted)} graph(s) older than {ttl_h}h")
+                swept = hosted.sweep(ttl_h * 3600)
+                if swept:
+                    logger.info(f"[janitor] removed {swept} hosted clone(s) older than {ttl_h}h")
             except Exception as e:
                 logger.error(f"[janitor] failed: {e}")
 
@@ -2174,6 +2318,17 @@ app.include_router(api, include_in_schema=False)
 
 _frontend_dist = os.environ.get("FLOWIFY_FRONTEND_DIST", "").strip()
 if _frontend_dist and _Path(_frontend_dist).is_dir():
+    @app.middleware("http")
+    async def _ui_cache_headers(request: Request, call_next):
+        # index.html names the hashed bundles: revalidate it, or a deploy stays invisible until the
+        # browser's heuristic cache expires. The hashed /assets never change, so cache them for good.
+        response = await call_next(request)
+        if request.url.path.startswith("/assets/"):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        elif response.headers.get("content-type", "").startswith("text/html"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     app.mount("/", StaticFiles(directory=_frontend_dist, html=True), name="ui")
 else:
     # Dev mode (`npm run dev` serves the frontend separately) or no build

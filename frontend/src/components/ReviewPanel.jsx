@@ -701,7 +701,9 @@ function BranchReview() {
                 {aiLoading ? "Asking Claude…" : `Ask Claude about the ${plural(Math.min(8, must.length), "must-check change")}`}
               </button>
             )}
-            {!review.ai_available && <span className="text-xs text-slate-400">Set <span translate="no" className="font-mono">ANTHROPIC_API_KEY</span> to ask Claude</span>}
+            {!review.ai_available && (review.hosted
+              ? <span className="text-xs text-slate-400">Read-only on the hosted demo: Claude notes and test runs work on a local instance</span>
+              : <span className="text-xs text-slate-400">Set <span translate="no" className="font-mono">ANTHROPIC_API_KEY</span> to ask Claude</span>)}
             {aiUsage && <span className="text-xs text-slate-400 tabular-nums">{fmt.format((aiUsage.input_tokens || 0) + (aiUsage.cache_read_input_tokens || 0))} in · {fmt.format(aiUsage.output_tokens || 0)} out tokens</span>}
           </span>
           {aiError && <p role="alert" className="basis-full text-xs text-rose-300">{aiError}</p>}

@@ -31,10 +31,21 @@ export function getSessionId() {
 // kept is what's actually connected, not an arbitrary prefix.
 export const MAX_RENDERED_NODES = 600;
 
+// A hosted visitor's own GitHub token: kept for this tab only (sessionStorage), sent as a header,
+// never stored by the server. It unlocks branches, pull requests and compare on the hosted demo.
+const TOKEN_KEY = "flowify_github_token";
+export function getGithubToken() {
+  try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; }
+}
+function saveGithubToken(t) {
+  try { t ? sessionStorage.setItem(TOKEN_KEY, t) : sessionStorage.removeItem(TOKEN_KEY); } catch { /* storage blocked */ }
+}
+
 export function apiFetch(url, options = {}) {
+  const token = getGithubToken();
   return fetch(url, {
     ...options,
-    headers: { ...(options.headers || {}), "X-Flowify-Session": getSessionId() },
+    headers: { ...(options.headers || {}), "X-Flowify-Session": getSessionId(), ...(token ? { "X-Flowify-GitHub-Token": token } : {}) },
   });
 }
 
@@ -283,9 +294,30 @@ export const useFlowStore = create((set, get) => ({
     }
   },
 
+  githubToken: getGithubToken(),
+  setGithubToken: async (token) => {
+    saveGithubToken(token.trim());
+    set({ githubToken: token.trim(), prs: null, prsError: "", commits: null });
+    await get().loadRepo();
+    if (get().mode !== "code") get().setMode(get().mode);  // reload the open list with (or without) the token
+  },
+
+  // Hosted demo: one request clones what it needs, reads the change and returns the review.
+  _hostedReview: async (body) => {
+    const r = await apiFetch(`${API}/review/hosted`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const out = await r.json().catch(() => null);
+    if (!r.ok) throw new Error(out?.detail || `Review failed (${r.status})`);
+    set({ reviewTarget: { graphId: out.graph_id, ref: body.pr ? `pr-${body.pr}` : out.ref, base: out.base, committed: true,
+                          author: false, label: out.label, hosted: body },
+          review: out.review, aiResults: {}, aiUsage: null, testRuns: {} });
+  },
+
   setMode: (mode) => {
     set({ mode, reviewOpen: mode !== "code", reviewTarget: null, review: null, reviewError: "", aiResults: {}, aiUsage: null, testRuns: {} });
-    if (mode === "prs") { get().loadPRs(); get().loadQueue(); }
+    if (mode === "prs") { get().loadPRs(); if (!get().repo?.hosted) get().loadQueue(); }
     if (mode === "compare") get().loadCommits();
     if (mode === "local") get().openWorkingCopy();
   },
@@ -307,6 +339,7 @@ export const useFlowStore = create((set, get) => ({
   openPR: async (number) => {
     set({ openingPR: number, prsError: "" });
     try {
+      if (get().repo?.hosted) { await get()._hostedReview({ graph_id: get().homeGraphId, pr: number }); return; }
       const r = await apiFetch(`${API}/prs/open`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ graph_id: get().homeGraphId, number }),
@@ -900,6 +933,7 @@ export const useFlowStore = create((set, get) => ({
     const b = base || queueBase;
     set({ openingRef: ref, queueError: "", commitsError: "" });
     try {
+      if (get().repo?.hosted) { await get()._hostedReview({ graph_id: get().graphId, base: b, head: ref }); return; }
       const r = await apiFetch(`${API}/queue/open`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ graph_id: homeGraphId, ref, base: b }),
@@ -929,6 +963,7 @@ export const useFlowStore = create((set, get) => ({
     const b = base || t.base;
     set({ reviewLoading: true, reviewError: "" });
     try {
+      if (t.hosted) { await get()._hostedReview(t.hosted); return; }  // read-only: re-read it from GitHub
       // Line numbers come from the stored graph, so re-read changed files first.
       // A failed sync is not fatal: the diff itself reports anything actually wrong.
       await apiFetch(`${API}/update`, {

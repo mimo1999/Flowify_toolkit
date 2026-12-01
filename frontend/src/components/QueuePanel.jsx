@@ -98,6 +98,7 @@ export default function QueuePanel() {
   const openBranch = useFlowStore((s) => s.openBranch);
   const removeBranch = useFlowStore((s) => s.removeBranch);
   const close = useFlowStore((s) => s.closeReview);
+  const hosted = useFlowStore((s) => !!s.repo?.hosted);  // branches ahead need a local checkout
   const [draft, setDraft] = React.useState(base);
   useEffect(() => { setDraft(base); }, [base]);
   useEffect(() => {
@@ -111,13 +112,13 @@ export default function QueuePanel() {
     <section aria-label="Pull requests" className="absolute inset-0 z-30 flex flex-col bg-[#0a0f1a]">
       <div className="flex items-center gap-3 px-4 py-3 border-b border-[#1a2540] shrink-0">
         <h2 className="text-base font-semibold text-white">Pull requests</h2>
-        <form onSubmit={(e) => { e.preventDefault(); load(draft); }} className="flex items-center gap-2 min-w-0">
+        {!hosted && <form onSubmit={(e) => { e.preventDefault(); load(draft); }} className="flex items-center gap-2 min-w-0">
           <label htmlFor="queue-base" className="text-xs text-slate-400 shrink-0">branches against</label>
           <input id="queue-base" value={draft} onChange={(e) => setDraft(e.target.value)} list="queue-bases" autoComplete="off" spellCheck={false} translate="no"
             className="w-32 min-w-0 bg-[#0f1629] border border-[#1e2d4a] rounded-lg px-2.5 py-1.5 text-sm font-mono text-slate-100 focus-visible:outline-none focus-visible:border-blue-500 focus-visible:ring-2 focus-visible:ring-blue-500/40" />
           <datalist id="queue-bases"><option value="main" /><option value="origin/main" /><option value="master" /></datalist>
           <button type="submit" disabled={loading} className="px-3 py-1.5 rounded-lg text-sm border border-[#1e2d4a] text-slate-200 hover:text-white hover:border-slate-500 disabled:opacity-40">{loading ? "Loading…" : "Refresh"}</button>
-        </form>
+        </form>}
         <button type="button" onClick={close} aria-label="Close review, back to the graph"
           className="ml-auto w-8 h-8 shrink-0 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-800"><CloseIcon /></button>
       </div>

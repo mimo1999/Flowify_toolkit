@@ -1,10 +1,10 @@
-import React, { useEffect } from "react";
-import { useFlowStore } from "../store.js";
+import React, { useEffect, useState } from "react";
+import { useFlowStore, API, apiFetch } from "../store.js";
 import { useDialog } from "./useDialog.js";
 
 // Bumping this key re-shows the modal to everyone once, if the content ever
 // changes enough to be worth re-surfacing — plain "seen" flags don't do that.
-const SEEN_KEY = "flowify_onboarding_seen_v1";
+const SEEN_KEY = "flowify_onboarding_seen_v2";  // v2: the four-option journey
 
 const CloseIcon = () => (
   <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -27,6 +27,10 @@ export default function WelcomeModal() {
   const helpOpen = useFlowStore((s) => s.helpOpen);
   const openHelp = useFlowStore((s) => s.openHelp);
   const closeHelp = useFlowStore((s) => s.closeHelp);
+  const [hosted, setHosted] = useState(false);
+  useEffect(() => {
+    apiFetch(`${API}/config`).then((r) => r.json()).then((c) => setHosted(!!c.server_mode)).catch(() => {});
+  }, []);
 
   // First-ever visit: open once, then remember so a refresh doesn't re-show it.
   useEffect(() => {
@@ -85,10 +89,17 @@ export default function WelcomeModal() {
               How to Use It
             </h3>
             <ol className="flex flex-col gap-2">
-              <Step n={1}>Paste a repo path or git URL and choose <b>Analyse repository</b>.</Step>
-              <Step n={2}>In <b>Review</b>, pick a branch from the queue, or check your own working copy before you ask for review.</Step>
-              <Step n={3}>Work through <b>Must check</b> first: static checks, the diff and the callers it did not update. <b>Explore</b> has the graph, search and trace.</Step>
+              <Step n={1}>Paste a repo path or git URL and choose <b>Analyse repository</b>. Pick a branch in the sidebar.</Step>
+              <Step n={2}>Choose what to do: <b>Read the codebase</b>, review <b>Pull requests</b>, <b>Compare commits</b>, or check <b>Local changes</b> (what a coding agent just edited).</Step>
+              <Step n={3}>In a review, work through <b>Must check</b> first: static checks, the diff, the callers it did not update, and what needs a human.</Step>
             </ol>
+            {hosted && (
+              <p className="mt-3 text-xs text-amber-200 bg-amber-950/40 border border-amber-800/50 rounded-lg p-2.5 leading-snug">
+                On this hosted demo, add your GitHub token in the sidebar to switch branches, review pull requests and compare commits (read-only).
+                Test runs, Claude notes and Local changes run on your machine:{" "}
+                <a href="https://github.com/mimo1999/Flowify_toolkit#readme" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-white">one command</a>.
+              </p>
+            )}
           </div>
 
           <div>

@@ -175,7 +175,7 @@ def test_repo_info_branches_commits_and_switching(repo):
 
 def test_pull_requests_come_from_github_and_only_from_github(monkeypatch):
     calls = []
-    monkeypatch.setattr(review_queue, "_github", lambda slug, path: calls.append((slug, path)) or [{
+    monkeypatch.setattr(review_queue, "_github", lambda slug, path, token=None: calls.append((slug, path)) or [{
         "number": 7, "title": "Fix it", "user": {"login": "ada"}, "head": {"ref": "fix"}, "base": {"ref": "main"},
         "draft": False, "html_url": "https://github.com/acme/widgets/pull/7", "updated_at": "2026-11-30T10:00:00Z"}])
     (pr,) = review_queue.pull_requests("acme/widgets")
@@ -183,3 +183,61 @@ def test_pull_requests_come_from_github_and_only_from_github(monkeypatch):
     assert calls[0][0] == "acme/widgets"
     assert review_queue.github_slug("git@github.com:acme/widgets.git") == "acme/widgets"
     assert review_queue.github_slug("https://gitlab.com/acme/widgets") is None
+
+
+def test_hosted_demo_reviews_prs_and_commit_ranges_only_with_a_token(repo, tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    from app import cloner, hosted, main
+    from app.models import HostedReviewRequest, QueueOpenRequest
+    bare = tmp_path / "remote.git"                           # stands in for github.com/acme/widgets
+    subprocess.run(["git", "clone", "-q", "--bare", str(repo), str(bare)], check=True)
+    git(repo, "push", "-q", str(bare), "feat/helper:refs/pull/1/head")
+    url, token = "https://github.com/acme/widgets", "ghp_" + "a" * 36
+    real_env = hosted.env
+
+    def env(t):
+        e = real_env(t)
+        e.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1=f"url.{bare.as_uri()}.insteadOf", GIT_CONFIG_VALUE_1=url,
+                 GIT_ALLOW_PROTOCOL="https:file")
+        return e
+    monkeypatch.setattr(hosted, "env", env)
+    monkeypatch.setattr(cloner, "FLOWIFY_WORKDIR", str(tmp_path / "work"))
+    monkeypatch.setattr(main, "IS_SERVER_MODE", True)
+    monkeypatch.setattr(review_queue, "_github", lambda slug, path, token=None: {"base": {"ref": "main"}, "title": "Change helper"})
+    home = pipeline.ingest(str(repo))
+    storage.set_repo_path(home.graph_id, url)
+    storage.set_owner(home.graph_id, "s1")
+    session = main._session_ctx.set("s1")
+    try:
+        info = main.repo_details(home.graph_id)                # no token: what the UI greys out
+        assert info["hosted"] and not info["token"] and info["branches"] == []
+        with pytest.raises(HTTPException) as no_token:
+            main.review_hosted(HostedReviewRequest(graph_id=home.graph_id, pr=1))
+        assert no_token.value.status_code == 401
+
+        reset = hosted.token_ctx.set(token)
+        try:
+            info = main.repo_details(home.graph_id)
+            assert info["default_branch"] == "main" and set(info["branches"]) == {"main", "feat/helper", "chore/lonely"}
+            pr = main.review_hosted(HostedReviewRequest(graph_id=home.graph_id, pr=1))
+            assert pr["label"] == "#1 Change helper" and pr["base"] == "origin/main" and pr["review"]["hosted"]
+            (helper,) = pr["review"]["functions"]
+            assert helper["name"] == "helper" and not pr["review"]["ai_available"]
+            assert main.get_node_source(pr["graph_id"], helper["id"])["code"]   # source outlives the checkout
+            clone = hosted.clone(url, token, "s1")
+            assert review_queue.worktrees(str(clone)) == [] and storage.repo_path(pr["graph_id"]) == url
+            assert "a" * 36 not in (clone / ".git" / "config").read_text()       # the token is never written down
+
+            assert [c["subject"] for c in main.list_commits(home.graph_id)["commits"]] == ["base"]
+            branch = main.open_branch(QueueOpenRequest(graph_id=home.graph_id, ref="feat/helper"))
+            log = main.list_commits(branch["graph_id"])["commits"]
+            assert [c["subject"] for c in log] == ["change helper", "base"]
+            rng = main.review_hosted(HostedReviewRequest(graph_id=branch["graph_id"], base=log[1]["short"], head=log[0]["short"]))
+            assert [f["name"] for f in rng["review"]["functions"]] == ["helper"]
+            with pytest.raises(HTTPException):
+                main.review_hosted(HostedReviewRequest(graph_id=home.graph_id, base="nope", head=log[0]["short"]))
+        finally:
+            hosted.token_ctx.reset(reset)
+    finally:
+        main._session_ctx.reset(session)
+    assert hosted.sweep(0) == 1 and not any((tmp_path / "work" / "flowify-hosted").iterdir())

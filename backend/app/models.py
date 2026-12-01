@@ -698,6 +698,14 @@ class PROpenRequest(BaseModel):
     number: int = Field(gt=0)
 
 
+class HostedReviewRequest(BaseModel):
+    """Hosted demo: a pull request (`pr`) or a commit range (`base`..`head`) of a git-link graph."""
+    graph_id: str
+    pr: Optional[int] = Field(None, gt=0)
+    base: Optional[str] = None
+    head: Optional[str] = None
+
+
 class LocalChangesRequest(BaseModel):
     """Review a checkout's uncommitted changes against its last commit (MCP)."""
     repo_path: str

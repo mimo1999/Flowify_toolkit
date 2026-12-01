@@ -659,6 +659,12 @@ def set_owner(graph_id: str, owner: str) -> None:
         cur.execute("UPDATE graphs SET owner=? WHERE graph_id=?", (owner, graph_id))
 
 
+def repo_path(graph_id: str) -> Optional[str]:
+    """The stored repo_path alone, without loading the graph."""
+    r = _conn().execute("SELECT repo_path FROM graphs WHERE graph_id=?", (graph_id,)).fetchone()
+    return r["repo_path"] if r else None
+
+
 def set_repo_path(graph_id: str, repo_path: str) -> None:
     """Overwrite the stored repo_path — used after a git-URL ingest, where
     pipeline.ingest() is handed a throwaway temp-clone directory but the
