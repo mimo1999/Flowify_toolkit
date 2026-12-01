@@ -1,6 +1,20 @@
-# Flowify AI
+# Flowify
 
-> **Know where to look in a change.** Flowify keeps a static flow graph of your whole codebase and ranks every change in a commit or PR by how far it can cascade, so reviewers, human and AI, spend their time on the code that can cause an outage and not on a dead function.
+**Know where to look in an AI-generated change.** Flowify ranks every function a pull request, commit range or uncommitted edit touches by how far a mistake there can cascade, so reviewers, human and AI, spend their time on the code that can cause an outage and not on a dead function.
+
+[![CI](https://github.com/mimo1999/Flowify_toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/mimo1999/Flowify_toolkit/actions/workflows/ci.yml)
+[![Live demo](https://img.shields.io/badge/demo-flowify--7vcn.onrender.com-2563eb)](https://flowify-7vcn.onrender.com/)
+[![MCP](https://img.shields.io/badge/MCP-review__local__changes-7c3aed)](#mcp-server-vs-code-integration)
+[![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](LICENSE)
+
+![Flowify reviewing a pull request on pallets/click: 36 changes ranked, 6 must check, 18 flagged for a human](docs/screenshots/change-review.png)
+
+```bash
+git clone https://github.com/mimo1999/Flowify_toolkit && cd Flowify_toolkit
+bash run.sh          # → http://localhost:5173, then paste a GitHub URL or a local path
+```
+
+Needs Python 3.11+, Node 20+ and git. No API key needed: an LLM (Ollama, Claude, OpenAI) only adds summaries and optional review notes.
 
 AI coding agents now deliver 1,000+ lines per feature change. Those lines are still reviewed by a developer and an approver, and the attention is spread evenly: a minimal change in a function nothing calls any more costs the same review bandwidth as a change to core logic that can cause a production outage if it is missed. A diff shows what changed, not what depends on it.
 
@@ -8,19 +22,31 @@ Flowify builds a static flow graph of the entire codebase up front and updates i
 
 Under the hood, Flowify ingests a codebase through three phases (repo context → AST/semantic enrichment → continuous learning), renders it with ReactFlow, and lets you explore and query it through a dark-themed UI. The LLM backend is fully pluggable — Ollama (local, free) is recommended for development; Claude, OpenAI, GitHub Copilot, and any OpenAI-compatible endpoint are supported — and every graph is also reachable by AI agents through an MCP server and a plain JSON export.
 
-**Live demo**: [flowify-7vcn.onrender.com](https://flowify-7vcn.onrender.com/) — paste a public git URL and explore. Hosted on Render's free tier, so it sleeps after 15 minutes idle (~30-60s cold start on the first request).
+**Live demo**: [flowify-7vcn.onrender.com](https://flowify-7vcn.onrender.com/) — paste a public git URL and explore its graph (reviewing changes needs a local instance, see below). Hosted on Render's free tier, so it sleeps after 15 minutes idle (~30-60s cold start on the first request).
 
 ---
 
-## Reviewing a change (local checkouts)
+## How you use it
 
-1. **Pick**: Review opens on a queue of branches ahead of `main`, ranked by their riskiest change, plus your own working copy.
-2. **Triage**: a branch's changes are grouped into *Must check*, *Worth a glance* and *Skim*, under a one-line verdict (must-check count, callers it breaks, untested changes, "could be split").
-3. **Verify**: each change leads with static contract checks (a caller that no longer binds, a redefinition, a changed default), optional Claude notes that must quote the code they are about, the diff, and the callers the change did not update. `j`/`k` move, `x` checks, `f` flags.
+1. **Add a repository**: a local path or a git link. A git link is cloned once (full history, kept under `_store/.repos/`) and fetched again when you add it later. The sidebar then shows the repository and a **branch** dropdown; picking a branch opens it in its own Flowify-managed checkout, so your working copy is never switched.
+2. **Pick what to do** from the sidebar:
+
+| Option | What you get |
+|---|---|
+| **Read the codebase** | The call graph: areas, functions, search, dry-run trace, hotspots and plain-English questions, for the selected branch. |
+| **Pull requests** | Open pull requests from the GitHub origin (and branches ahead of the default branch). *Review* fetches the PR, checks it out and opens the change analysis. |
+| **Compare commits** | Any two commits on the selected branch, reviewed the same way as a PR. |
+| **Local changes** | Uncommitted edits against the last commit, in author mode: the fast way to see what a coding agent just changed. Also available to agents as the `review_local_changes` MCP tool, which returns a link that opens this view. Needs a repository added by local path. |
+
+### The change analysis
+
+1. **Triage**: changes are grouped into *Must check*, *Worth a glance* and *Skim*, under a one-line verdict (must-check count, how many need a human, untested changes, "could be split"). Each change has a 0-100 risk score made of named factors.
+2. **Verify**: each change leads with static contract checks (a caller that no longer binds, a redefinition, a changed default), optional Claude notes that must quote the code they are about, the diff, and the callers the change did not update. `j`/`k` move, `x` checks, `f` flags.
+3. **Coverage**: every changed line is accounted for. Each change shows what was checked and its limits; anything Flowify could not tell (a name shared by many functions, no confirmed caller, a removed function, a changed file outside the graph) is marked *needs a human*, and a *Not analysed* list covers lines no change covers. "Needs a human" never changes a bucket.
 4. **Finish**: one click marks every low-risk change skimmed; *Finish* copies a review summary for the PR. After the author pushes again, only the changes edited since you checked are shown.
-5. **Authors** check their working copy first: run the tests that reach each must-check change, or leave a note, saved to `.flowify/review.json`.
+5. **Authors** check their own change first: run the tests that reach each must-check change, or leave a note, saved to `.flowify/review.json`.
 
-Scoring, checks and limits: [docs/change-risk.md](docs/change-risk.md).
+Scoring, checks, coverage and limits: [docs/change-risk.md](docs/change-risk.md). Reviewing needs git and a local instance (`FLOWIFY_MODE=local`); a hosted instance reads codebases only.
 
 ## Features
 
@@ -42,9 +68,15 @@ Scoring, checks and limits: [docs/change-risk.md](docs/change-risk.md).
 
 ## Screenshots
 
+### Pull requests, ranked before you open one
+
+Open PRs come straight from GitHub; branches ahead of the default branch are scored from the graph without checking them out.
+
+![Pull requests of pallets/click listed in Flowify](docs/screenshots/pull-requests.png)
+
 ### Graph exploration — drill-down from files to functions
 
-After ingestion the graph loads instantly. The **Jump to a Level** selector (Explore · Areas · Functions) switches abstraction levels; Areas are groups found from call patterns, not folders. Each node card shows the file/function name, path, symbol count, and a code-based one-line description.
+After ingestion the graph loads instantly. The **View** selector (Start · Areas · Functions) switches abstraction levels; Areas are groups found from call patterns, not folders. Each node card shows the file/function name, path, symbol count, and a code-based one-line description.
 
 ![Flowify graph — Files depth view showing 103 source files](docs/screenshots/04_files_depth.png)
 
@@ -164,8 +196,8 @@ All provider responses are cached to `_store/llm_cache/` keyed by SHA256 of the 
 | `FLOWIFY_MODE` | `local` | `local` (desktop use) or `server` (hosted deploy) — see [Deployment](#deployment) |
 | `FLOWIFY_FRONTEND_DIST` | *(unset)* | Path to a built `frontend/dist`; if set, the backend serves it at `/` |
 | `FLOWIFY_ALLOWED_ROOTS` | *(unset)* | `server` mode only: `os.pathsep`-separated local paths ingest is allowed to read |
-| `FLOWIFY_WORKDIR` | system temp dir | Where git-URL clones are made before ingest, then deleted |
-| `FLOWIFY_MAX_CLONE_MB` | `100` | Reject a git-URL clone larger than this (clones are shallow, `depth=1`, regardless) |
+| `FLOWIFY_WORKDIR` | system temp dir | `server` mode only: where git-URL clones are made before ingest, then deleted (local mode keeps full clones under `$FLOWIFY_STORE/.repos/`) |
+| `FLOWIFY_MAX_CLONE_MB` | `100` | `server` mode only: reject a git-URL clone larger than this (clones are shallow, `depth=1`, regardless) |
 | `FLOWIFY_CORS_ORIGINS` | `server`: `*`; `local`: `http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000` | Comma-separated allowed origins. Local mode is narrow because its review endpoints run tests and write into the repo — see [Deploying the review workflow](#deploying-the-review-workflow) |
 | `FLOWIFY_REVIEW_MODEL` / `FLOWIFY_REVIEW_EFFORT` | `claude-haiku-5-5` / `medium` | Model and effort for Claude review notes (local mode only) |
 | `FLOWIFY_GRAPH_TTL_H` | `24` | `server` mode only: delete graphs older than this many hours |
@@ -236,7 +268,8 @@ Render's default GitHub auto-deploy.
 
 The `review-workflow` branch adds the review screen, queue, test runs, author notes and Claude notes. Before merging it into the branch Render deploys from:
 
-- **Hosted site: no config change.** Every review, queue, test-run, notes and Claude endpoint returns 400 in `server` mode, and now does so before loading the graph. `render.yaml` already sets `FLOWIFY_CORS_ORIGINS="*"`, and `server` mode still defaults to `*`. No Anthropic key is needed on the server.
+- **Hosted site: no config change.** Every review, queue, branch, commit, pull-request, local-changes, test-run, notes and Claude endpoint returns 400 in `server` mode, and does so before loading the graph. The UI then offers only *Read the codebase*. Git links in `server` mode are still shallow-cloned and deleted.
+- **Local git links are kept.** In `local` mode a git link is a full clone under `_store/.repos/` (reused and fetched when added again), plus up to 5 review checkouts under `_store/.worktrees/`. Delete those folders to reclaim disk. Pull requests are read from the GitHub REST API (`GITHUB_TOKEN` optional) and fetched as `refs/flowify/pr/<n>`. `render.yaml` already sets `FLOWIFY_CORS_ORIGINS="*"`, and `server` mode still defaults to `*`. No Anthropic key is needed on the server.
 - **Image:** `anthropic` is a new Python dependency and GitPython is gone. git was already installed in the [Dockerfile](Dockerfile), and is now the only way the app talks to git (clone, update, diff, worktrees).
 - **Clones time out after 300 s** (`cloner.CLONE_TIMEOUT`). A slow repo now fails with a clear error instead of holding the single worker.
 - **Local CORS is narrower.** Without `FLOWIFY_CORS_ORIGINS`, a `local` backend accepts only the dev UI (`localhost:5173`, `127.0.0.1:5173`) and itself (`localhost:8000`), so a website you visit cannot run your tests or write `.flowify/review.json`. Same-origin setups need nothing: Vite's `/api` proxy, or the Docker image serving the UI on `:7860`. A frontend on another origin talking to a `local` backend (Vercel, another port) must list that origin in `FLOWIFY_CORS_ORIGINS`.
@@ -291,6 +324,7 @@ repo_path
 
 - Graphs: stored in a SQLite database at `$FLOWIFY_STORE/flowify.db` — `{graph_id}` is a 12-char hex from `uuid4().hex[:12]`
 - MCP repo IDs: 12-char hex from SHA256 of `repo_path` — **different from graph IDs**
+- Local mode only: `.repos/` holds full clones of added git links, `.worktrees/` the review checkouts of branches, PRs and commits (max 5, least recently used removed first, each with its own graph)
 - Override store location with `FLOWIFY_STORE` env var
 
 ---
@@ -320,6 +354,23 @@ and the built frontend use. See the router-mounting comment at the top of
 | `POST` | `/update` | `{graph_id}` | Re-ingests changed files via git diff |
 | `GET` | `/provider_info` | — | Active LLM provider name + model |
 | `GET` | `/limits` | — | Active ingest thresholds (`null` outside server mode) |
+
+### Review endpoints (local mode, git checkouts only)
+
+| Method | Path | Body / Params | Returns |
+|---|---|---|---|
+| `GET` | `/repo` | `?graph_id=` | Name, origin URL, current and default branch, every branch |
+| `POST` | `/branch/open` | `{graph_id, ref}` | The graph for that branch (the checkout itself, or a worktree) |
+| `GET` | `/commits` | `?graph_id=&ref=HEAD&limit=100` | Recent commits, newest first |
+| `GET` | `/prs` | `?graph_id=` | Open pull requests of the GitHub origin |
+| `POST` | `/prs/open` | `{graph_id, number}` | Fetches the PR, checks it out; `{graph_id, ref, base, label}` to review |
+| `GET` | `/queue` | `?graph_id=&base=main&days=30` | Branches ahead of `base`, scored from the loaded graph (an estimate) |
+| `POST` | `/queue/open` | `{graph_id, ref, base}` | Checks out any ref (branch or commit) into a worktree and returns its graph |
+| `DELETE` | `/queue/worktree` | `?graph_id=&ref=` | Removes that worktree and its graph |
+| `GET` | `/review` | `?graph_id=&base=HEAD&committed=false` | Ranked change chunks with scores, catalogue, contract checks, coverage, `needs_human`, `not_analysed` |
+| `POST` | `/review/ai` | `{graph_id, base, chunk_ids, author}` | Claude notes on the picked chunks (needs `ANTHROPIC_API_KEY`) |
+| `POST` | `/review/tests` | `{graph_id, base, chunk_id}` | Runs the pytest tests that reach one chunk |
+| `PUT` | `/review/notes` | `{graph_id, chunks}` | Writes the author's notes to `.flowify/review.json` |
 
 ### Analysis endpoints
 
@@ -356,6 +407,7 @@ All four auto-build their metadata on demand for graphs ingested before the feat
 | `GET` | `/mcp/hotspots?graph_id=` | God nodes, critical bridges, high-risk components |
 | `GET` | `/mcp/cycles?graph_id=` | Circular dependencies and surprising cross-module couplings |
 | `GET` | `/mcp/architectural_summary?graph_id=` | The architecture report as Markdown, for agent consumption |
+| `POST` | `/mcp/local_changes` | `{repo_path, base="HEAD"}`: a checkout's uncommitted changes, ranked, as JSON and Markdown, with a `ui_url` that opens the same review (local mode only) |
 
 ---
 
@@ -366,6 +418,8 @@ cd mcp_server
 .\setup.ps1        # registers the MCP server into VS Code
 # restart VS Code, then ask your AI assistant: "What tools do you have available?"
 ```
+
+After editing code, an agent can call `review_local_changes` with the repository path: it gets the uncommitted changes ranked by what they can break, what needs a human, and an "Open in Flowify" link (set by `FLOWIFY_UI_URL`) that shows the same review in the UI.
 
 Agent CLI (from `backend/`):
 
